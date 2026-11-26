@@ -2,6 +2,8 @@ name: Compilar APK
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -13,7 +15,14 @@ jobs:
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
       - run: chmod +x gradlew && ./gradlew --no-daemon assembleDebug
+      - run: cp app/build/outputs/apk/debug/app-debug.apk cuadros-vivos.apk
       - uses: actions/upload-artifact@v4
         with:
           name: cuadros-vivos-debug
-          path: app/build/outputs/apk/debug/*.apk
+          path: cuadros-vivos.apk
+      - uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main'
+        with:
+          tag_name: poc
+          name: POC (última compilación)
+          files: cuadros-vivos.apk
