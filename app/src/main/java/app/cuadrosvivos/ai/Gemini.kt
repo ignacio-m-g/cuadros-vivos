@@ -1,0 +1,148 @@
+package app.cuadrosvivos.ai
+
+import android.util.Base64
+import app.cuadrosvivos.data.Config
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/** Orden ya interpretada. mode: "search" (buscar en internet) o "generate" (crear con IA). */
+data class Order(
+    val mode: String,
+    val query: String,
+    val prompt: String,
+    val frames: List<Int>,
+)
+
+class ApiException(val code: Int, message: String) : IOException(message)
+
+/** Gemini por REST: interpreta la orden de voz y genera imágenes. */
+object Gemini {
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private fun call(key: String, model: String, body: JSONObject): JSONObject {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/${model.trim()}:generateContent"
+        val req = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", key.trim())
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                val detail = try {
+                    JSONObject(text).optJSONObject("error")?.optString("message") ?: text.take(200)
+                } catch (e: Exception) {
+                    text.take(200)
+                }
+                throw ApiException(resp.code, "Gemini ${resp.code}: $detail")
+            }
+            return JSONObject(text)
+        }
+    }
+
+    private fun parts(root: JSONObject): JSONArray {
+        val candidate = root.optJSONArray("candidates")?.optJSONObject(0)
+        return candidate?.optJSONObject("content")?.optJSONArray("parts") ?: JSONArray()
+    }
+
+    private fun userText(text: String): JSONArray {
+        val part = JSONObject().put("text", text)
+        val content = JSONObject().put("role", "user").put("parts", JSONArray().put(part))
+        return JSONArray().put(content)
+    }
+
+    fun parseOrder(cfg: Config, spoken: String): Order {
+        val frameList = cfg.frames.mapIndexed { i, f -> "$i: ${f.name.ifBlank { "Cuadro ${i + 1}" }}" }
+            .joinToString("\n")
+        val instructions = """
+Eres el intérprete de órdenes de una app que pone imágenes en cuadros digitales verticales.
+Cuadros disponibles (índice: nombre):
+$frameList
+
+Devuelve solo un objeto JSON con estos campos:
+- "mode": "search" si piden una imagen que ya existe (póster de película, portada o arte de un juego, foto, obra conocida); "generate" si piden crear o generar una imagen nueva.
+- "query": para "search", consulta de búsqueda de imágenes corta y eficaz (nombre exacto de la obra más un término como poster, artwork o cover art). Cadena vacía para "generate".
+- "prompt": para "generate", descripción detallada en inglés de la imagen, en composición vertical, incluyendo cualquier texto que deba aparecer escrito tal cual. Cadena vacía para "search".
+- "frames": lista de índices de los cuadros destino. Si no se indica ninguno, o se dice "cada cuadro" o "los cuadros", incluye todos.
+
+Orden del usuario: $spoken
+        """.trimIndent()
+
+        val body = JSONObject()
+        body.put("contents", userText(instructions))
+        body.put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+        val root = call(cfg.geminiKey, cfg.textModel, body)
+
+        val sb = StringBuilder()
+        val p = parts(root)
+        for (i in 0 until p.length()) sb.append(p.optJSONObject(i)?.optString("text") ?: "")
+        var raw = sb.toString().trim()
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) throw IOException("No se pudo interpretar la orden")
+        raw = raw.substring(start, end + 1)
+        val json = JSONObject(raw)
+
+        val indexes = ArrayList<Int>()
+        val arr = json.optJSONArray("frames")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val n = arr.optInt(i, -1)
+                if (n >= 0 && n < cfg.frames.size && !indexes.contains(n)) indexes.add(n)
+            }
+        }
+        if (indexes.isEmpty()) indexes.addAll(cfg.frames.indices)
+
+        val mode = if (json.optString("mode") == "generate") "generate" else "search"
+        val query = json.optString("query").ifBlank { spoken }
+        val prompt = json.optString("prompt").ifBlank { spoken }
+        return Order(mode, query, prompt, indexes)
+    }
+
+    /** Genera una imagen vertical. Devuelve los bytes (PNG o JPEG) tal como los entrega el modelo. */
+    fun generateImage(cfg: Config, prompt: String): ByteArray {
+        val fullPrompt = "$prompt\n\nVertical portrait poster composition that fills the whole frame, " +
+            "strong contrast and vivid saturated colours, suitable for a colour e-ink display."
+
+        // El panel es 12:17; 3:4 es la proporción admitida más cercana y se recorta al ajustar.
+        val attempts = listOf(
+            JSONObject().put("aspectRatio", "3:4").put("imageSize", "2K"),
+            JSONObject().put("aspectRatio", "3:4"),
+            null,
+        )
+        var lastError: Exception? = null
+        for (imageConfig in attempts) {
+            val gen = JSONObject()
+            gen.put("responseModalities", JSONArray().put("TEXT").put("IMAGE"))
+            if (imageConfig != null) gen.put("imageConfig", imageConfig)
+            val body = JSONObject()
+            body.put("contents", userText(fullPrompt))
+            body.put("generationConfig", gen)
+            try {
+                val p = parts(call(cfg.geminiKey, cfg.imageModel, body))
+                for (i in 0 until p.length()) {
+                    val part = p.optJSONObject(i) ?: continue
+                    val inline = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data") ?: continue
+                    val data = inline.optString("data")
+                    if (data.isNotBlank()) return Base64.decode(data, Base64.DEFAULT)
+                }
+                throw IOException("El modelo no devolvió ninguna imagen")
+            } catch (e: ApiException) {
+                lastError = e
+                // 400 suele indicar que el modelo no admite esa configuración: se prueba la siguiente.
+                if (e.code != 400) throw e
+            }
+        }
+        throw lastError ?: IOException("No se pudo generar la imagen")
+    }
+}
