@@ -18,10 +18,13 @@ object Pusher {
         val client = FrameClient(frame.ip)
         val direct = client.deviceInfo()
         if (direct != null) return direct
-        if (frame.bleMac.isBlank()) return null
+        if (frame.bleMac.isBlank()) {
+            Store.log(ctx, "${frame.name}: dormido y sin MAC Bluetooth configurada; no se puede despertar")
+            return null
+        }
 
         val woke = BleWaker.wake(ctx, frame.bleMac)
-        Store.log(ctx, "${frame.name}: despertar por Bluetooth ${if (woke) "enviado" else "sin confirmación"}")
+        Store.log(ctx, "${frame.name}: despertar por Bluetooth ${if (woke) "OK" else "fallo"} (${BleWaker.lastDetail})")
         // Tras despertar, el cuadro tarda unos segundos en volver a la Wi-Fi.
         repeat(15) {
             delay(3000L)
@@ -48,6 +51,7 @@ object Pusher {
                 "${frame.name}: no responde"
             } else {
                 saveInfo(ctx, frame, info)
+                Store.log(ctx, "${frame.name} deviceInfo: ${info.toString().take(700)}")
                 val w = info.optInt("width", 0)
                 val h = info.optInt("height", 0)
                 "${frame.name}: OK · ${w}x$h · batería ${info.optInt("battery", -1)}% · ${info.optString("screen_model")}"

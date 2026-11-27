@@ -19,33 +19,45 @@ data class Order(
     val frames: List<Int>,
 )
 
+/** Resultado de comprobar la clave: modelos a usar y un texto para mostrar. */
+data class ModelCheck(val textModel: String, val imageModel: String, val message: String)
+
 class ApiException(val code: Int, message: String) : IOException(message)
 
 /** Gemini por REST: interpreta la orden de voz y genera imágenes. */
 object Gemini {
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+    private const val BASE = "https://generativelanguage.googleapis.com/v1beta"
+
+    // Interpretar debe ser rápido: si tarda más, se corta y se usa el intérprete local.
+    private val textHttp = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    private fun call(key: String, model: String, body: JSONObject): JSONObject {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/${model.trim()}:generateContent"
+    private val imageHttp = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(150, TimeUnit.SECONDS)
+        .callTimeout(170, TimeUnit.SECONDS)
+        .build()
+
+    private fun errorDetail(text: String): String {
+        return try {
+            JSONObject(text).optJSONObject("error")?.optString("message") ?: text.take(200)
+        } catch (e: Exception) {
+            text.take(200)
+        }
+    }
+
+    private fun call(client: OkHttpClient, key: String, model: String, body: JSONObject): JSONObject {
+        val url = "$BASE/models/${model.trim()}:generateContent"
         val req = Request.Builder()
             .url(url)
             .header("x-goog-api-key", key.trim())
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .build()
-        http.newCall(req).execute().use { resp ->
+        client.newCall(req).execute().use { resp ->
             val text = resp.body?.string() ?: ""
-            if (!resp.isSuccessful) {
-                val detail = try {
-                    JSONObject(text).optJSONObject("error")?.optString("message") ?: text.take(200)
-                } catch (e: Exception) {
-                    text.take(200)
-                }
-                throw ApiException(resp.code, "Gemini ${resp.code}: $detail")
-            }
+            if (!resp.isSuccessful) throw ApiException(resp.code, "Gemini ${resp.code}: ${errorDetail(text)}")
             return JSONObject(text)
         }
     }
@@ -59,6 +71,45 @@ object Gemini {
         val part = JSONObject().put("text", text)
         val content = JSONObject().put("role", "user").put("parts", JSONArray().put(part))
         return JSONArray().put(content)
+    }
+
+    /** Lista los modelos que admite la clave y corrige los configurados si no existen. */
+    fun checkModels(cfg: Config): ModelCheck {
+        val req = Request.Builder()
+            .url("$BASE/models?pageSize=1000")
+            .header("x-goog-api-key", cfg.geminiKey.trim())
+            .build()
+        val names = ArrayList<String>()
+        textHttp.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) throw ApiException(resp.code, "Gemini ${resp.code}: ${errorDetail(text)}")
+            val models = JSONObject(text).optJSONArray("models") ?: JSONArray()
+            for (i in 0 until models.length()) {
+                val m = models.optJSONObject(i) ?: continue
+                val methods = m.optJSONArray("supportedGenerationMethods")?.toString() ?: ""
+                if (methods.contains("generateContent")) names.add(m.optString("name").removePrefix("models/"))
+            }
+        }
+
+        val special = listOf("image", "tts", "audio", "live", "embedding", "robotics", "computer")
+        val textCandidates = names.filter { n -> n.startsWith("gemini") && special.none { n.contains(it) } }
+        val imageCandidates = names.filter { it.startsWith("gemini") && it.contains("image") }
+
+        val text = when {
+            names.contains(cfg.textModel) -> cfg.textModel
+            else -> textCandidates.filter { it.contains("flash-lite") }.maxOrNull()
+                ?: textCandidates.filter { it.contains("flash") }.maxOrNull()
+                ?: textCandidates.maxOrNull()
+                ?: cfg.textModel
+        }
+        val image = when {
+            names.contains(cfg.imageModel) -> cfg.imageModel
+            else -> imageCandidates.filter { it.contains("flash") }.maxOrNull()
+                ?: imageCandidates.maxOrNull()
+                ?: cfg.imageModel
+        }
+        val note = if (imageCandidates.isEmpty()) " Esta clave no ofrece ningún modelo de imagen." else ""
+        return ModelCheck(text, image, "Clave válida (${names.size} modelos). Texto: $text · Imagen: $image.$note")
     }
 
     fun parseOrder(cfg: Config, spoken: String): Order {
@@ -81,7 +132,7 @@ Orden del usuario: $spoken
         val body = JSONObject()
         body.put("contents", userText(instructions))
         body.put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
-        val root = call(cfg.geminiKey, cfg.textModel, body)
+        val root = call(textHttp, cfg.geminiKey, cfg.textModel, body)
 
         val sb = StringBuilder()
         val p = parts(root)
@@ -109,6 +160,43 @@ Orden del usuario: $spoken
         return Order(mode, query, prompt, indexes)
     }
 
+    /** Intérprete de reserva, sin IA: palabras clave y nombres de cuadro. */
+    fun parseLocally(cfg: Config, spoken: String): Order {
+        val text = spoken.lowercase()
+        val generateWords = listOf("genera", "generar", "crea ", "crear", "créa", "dibuja", "inventa", "con ia", "inteligencia artificial")
+        val mode = if (generateWords.any { text.contains(it) }) "generate" else "search"
+
+        val indexes = ArrayList<Int>()
+        cfg.frames.forEachIndexed { i, f ->
+            val name = f.name.trim().lowercase()
+            if (name.isNotEmpty() && text.contains(name)) indexes.add(i)
+        }
+        if (indexes.isEmpty()) indexes.addAll(cfg.frames.indices)
+
+        var query = text
+        val noise = ArrayList<String>()
+        for (f in cfg.frames) {
+            val name = f.name.trim().lowercase()
+            if (name.isNotEmpty()) {
+                noise.add("en el cuadro de la $name")
+                noise.add("en el cuadro de $name")
+                noise.add("en el de la $name")
+                noise.add("en el cuadro $name")
+            }
+        }
+        noise.addAll(
+            listOf(
+                "quiero que pongas", "quiero que me pongas", "quiero", "ponme", "pon ", "busca ",
+                "en cada cuadro", "en los cuadros", "en cada uno", "en el cuadro",
+                "un cuadro de", "una imagen de", "una foto de",
+            ),
+        )
+        for (n in noise) query = query.replace(n, " ")
+        query = query.replace(Regex("\\s+"), " ").trim()
+        if (query.isBlank()) query = spoken
+        return Order(mode, query, spoken, indexes)
+    }
+
     /** Genera una imagen vertical. Devuelve los bytes (PNG o JPEG) tal como los entrega el modelo. */
     fun generateImage(cfg: Config, prompt: String): ByteArray {
         val fullPrompt = "$prompt\n\nVertical portrait poster composition that fills the whole frame, " +
@@ -129,7 +217,7 @@ Orden del usuario: $spoken
             body.put("contents", userText(fullPrompt))
             body.put("generationConfig", gen)
             try {
-                val p = parts(call(cfg.geminiKey, cfg.imageModel, body))
+                val p = parts(call(imageHttp, cfg.geminiKey, cfg.imageModel, body))
                 for (i in 0 until p.length()) {
                     val part = p.optJSONObject(i) ?: continue
                     val inline = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data") ?: continue

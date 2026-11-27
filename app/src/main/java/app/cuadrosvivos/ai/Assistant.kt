@@ -24,8 +24,16 @@ object Assistant {
     suspend fun interpret(ctx: Context, spoken: String): Order = withContext(Dispatchers.IO) {
         val cfg = Store.load(ctx)
         if (cfg.frames.isEmpty()) throw IOException("Primero da de alta los cuadros")
-        if (cfg.geminiKey.isBlank()) throw IOException("Falta la clave de Gemini en Ajustes")
-        val order = Gemini.parseOrder(cfg, spoken)
+        val started = System.currentTimeMillis()
+        val order = try {
+            if (cfg.geminiKey.isBlank()) throw IOException("sin clave de Gemini")
+            Gemini.parseOrder(cfg, spoken)
+        } catch (e: Exception) {
+            // Si Gemini falla o tarda demasiado, se interpreta en local para no bloquear el flujo.
+            Store.log(ctx, "Intérprete IA falló (${e.message}); se usa el intérprete local")
+            Gemini.parseLocally(cfg, spoken)
+        }
+        Store.log(ctx, "Interpretación en ${(System.currentTimeMillis() - started) / 1000} s con ${cfg.textModel}")
         val what = if (order.mode == "search") "buscar «${order.query}»" else "generar"
         Store.log(ctx, "Orden: «$spoken» → $what en ${order.frames.size} cuadro(s)")
         order
@@ -42,9 +50,10 @@ object Assistant {
         if (targets.isEmpty()) throw IOException("No hay cuadros destino")
 
         if (order.mode == "generate") {
+            if (cfg.geminiKey.isBlank()) throw IOException("Para generar hace falta la clave de Gemini en Ajustes")
             val out = ArrayList<Proposal>()
             for (frame in targets) {
-                progress("Generando imagen para ${frame.name}…")
+                progress("Generando imagen para ${frame.name} con ${cfg.imageModel}… (hasta 2 min)")
                 val bytes = Gemini.generateImage(cfg, order.prompt)
                 val file = File(ctx.cacheDir, "gen_${System.nanoTime()}.img")
                 file.writeBytes(bytes)
@@ -53,11 +62,18 @@ object Assistant {
             }
             ProposalSet(out, cursor)
         } else {
-            if (cfg.braveKey.isBlank()) throw IOException("Falta la clave de Brave Search en Ajustes")
+            if (cfg.serperKey.isBlank() && cfg.braveKey.isBlank()) {
+                throw IOException("Falta la clave de un buscador en Ajustes (Serper tiene prueba gratuita)")
+            }
             if (cachedQuery != order.query || cachedCandidates.isEmpty()) {
                 progress("Buscando «${order.query}»…")
-                cachedCandidates = ImageSearch.search(cfg.braveKey, order.query)
+                cachedCandidates = if (cfg.serperKey.isNotBlank()) {
+                    ImageSearch.searchSerper(cfg.serperKey, order.query)
+                } else {
+                    ImageSearch.searchBrave(cfg.braveKey, order.query)
+                }
                 cachedQuery = order.query
+                Store.log(ctx, "Búsqueda «${order.query}»: ${cachedCandidates.size} resultados")
             }
             val first = targets[0]
             val ranked = ImageSearch.rank(cachedCandidates, first.targetWidth, first.targetHeight)

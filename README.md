@@ -9,7 +9,7 @@ por Bluetooth LE y la sube por la API HTTP local.
 1. Orden por voz o texto: «pon un cuadro de ISS Vanguard en cada cuadro», «en el de la izquierda
    un póster de Star Wars», «genera una imagen de cumpleaños para Juan».
 2. Gemini la convierte en: buscar o generar, consulta o prompt, y cuadros destino.
-3. Buscar: Brave Image Search, ordenando por cercanía a la proporción y resolución nativas
+3. Buscar: Serper (Google Imágenes) o Brave, ordenando por cercanía a la proporción y resolución nativas
    (2160x3060, 12:17) y descargando una imagen distinta por cuadro.
    Generar: modelo de imagen de Gemini en vertical.
 4. Vista previa con «Enviar», «Otras» o «Descartar».
@@ -22,7 +22,7 @@ Versiones: AGP 8.7.3, Kotlin 2.0.21, Gradle 8.9, compileSdk/targetSdk 35, minSdk
 
 ## Primer uso
 
-1. Ajustes: clave de Gemini API y clave de Brave Search API.
+1. Ajustes: clave de Gemini API y clave de Serper (o Brave). "Comprobar clave de Gemini" ajusta los modelos.
 2. Cuadros: «Detectar cuadros» (con el móvil en la Wi-Fi de casa). Renombrarlos «Izquierda» y «Derecha».
 3. «Probar» en cada cuadro para confirmar despertar, resolución y batería.
 4. Pedir.

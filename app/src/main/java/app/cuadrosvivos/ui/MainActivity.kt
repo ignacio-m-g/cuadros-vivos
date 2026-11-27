@@ -46,16 +46,20 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import app.cuadrosvivos.ai.Assistant
+import app.cuadrosvivos.ai.Gemini
 import app.cuadrosvivos.ai.Order
 import app.cuadrosvivos.ai.Proposal
 import app.cuadrosvivos.data.Config
 import app.cuadrosvivos.data.Frame
 import app.cuadrosvivos.data.Store
 import app.cuadrosvivos.engine.Renderer
+import app.cuadrosvivos.frame.BleDevice
 import app.cuadrosvivos.frame.BleWaker
 import app.cuadrosvivos.frame.Discovery
 import app.cuadrosvivos.frame.Pusher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 class MainActivity : ComponentActivity() {
@@ -325,7 +329,7 @@ fun FrameDialog(ctx: Context, initial: Frame, onDismiss: () -> Unit, onSave: (Fr
     var ip by remember { mutableStateOf(initial.ip) }
     var mac by remember { mutableStateOf(initial.bleMac) }
     var scanning by remember { mutableStateOf(false) }
-    var found by remember { mutableStateOf(listOf<Pair<String, String>>()) }
+    var found by remember { mutableStateOf(listOf<BleDevice>()) }
     var scanNote by remember { mutableStateOf("") }
 
     AlertDialog(
@@ -344,14 +348,19 @@ fun FrameDialog(ctx: Context, initial: Frame, onDismiss: () -> Unit, onSave: (Fr
                     scanNote = "Buscando…"
                     scope.launch {
                         found = BleWaker.scan(ctx)
-                        scanNote = if (found.isEmpty()) "Nada encontrado (revisa Bluetooth y permisos)" else ""
+                        scanNote = if (found.isEmpty()) {
+                            "Nada encontrado: ${BleWaker.lastDetail}"
+                        } else {
+                            "Los marcados con ★ parecen cuadros. Acerca el móvil al cuadro: el de señal más alta suele ser el suyo."
+                        }
                         scanning = false
                     }
                 }) { Text("Buscar por Bluetooth") }
                 if (scanNote.isNotBlank()) Text(scanNote)
-                for (device in found) {
-                    TextButton(onClick = { mac = device.second }) {
-                        Text("${device.first} · ${device.second}")
+                for (device in found.take(20)) {
+                    TextButton(onClick = { mac = device.mac }) {
+                        val star = if (device.isFrame) "★ " else ""
+                        Text("$star${device.name.ifBlank { "(sin nombre)" }} · ${device.mac} · ${device.rssi} dBm")
                     }
                 }
             }
@@ -373,7 +382,10 @@ fun FrameDialog(ctx: Context, initial: Frame, onDismiss: () -> Unit, onSave: (Fr
 @Composable
 fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
     var gemini by remember { mutableStateOf(config.geminiKey) }
+    val scope = rememberCoroutineScope()
     var brave by remember { mutableStateOf(config.braveKey) }
+    var serper by remember { mutableStateOf(config.serperKey) }
+    var checking by remember { mutableStateOf(false) }
     var textModel by remember { mutableStateOf(config.textModel) }
     var imageModel by remember { mutableStateOf(config.imageModel) }
     var note by remember { mutableStateOf("") }
@@ -390,8 +402,15 @@ fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
+            serper, { serper = it },
+            label = { Text("Clave de Serper (buscar imágenes; prueba gratis)") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
             brave, { brave = it },
-            label = { Text("Clave de Brave Search API (buscar imágenes)") },
+            label = { Text("Clave de Brave Search (alternativa, opcional)") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth(),
@@ -409,12 +428,32 @@ fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
                 it.copy(
                     geminiKey = gemini.trim(),
                     braveKey = brave.trim(),
+                    serperKey = serper.trim(),
                     textModel = textModel.trim().ifBlank { Config().textModel },
                     imageModel = imageModel.trim().ifBlank { Config().imageModel },
                 )
             }
             note = "Guardado"
         }) { Text("Guardar") }
+        OutlinedButton(enabled = !checking && gemini.isNotBlank(), onClick = {
+            checking = true
+            note = "Comprobando la clave de Gemini…"
+            val probe = config.copy(geminiKey = gemini.trim(), textModel = textModel.trim(), imageModel = imageModel.trim())
+            scope.launch {
+                try {
+                    val check = withContext(Dispatchers.IO) { Gemini.checkModels(probe) }
+                    textModel = check.textModel
+                    imageModel = check.imageModel
+                    change {
+                        it.copy(geminiKey = gemini.trim(), textModel = check.textModel, imageModel = check.imageModel)
+                    }
+                    note = check.message
+                } catch (e: Exception) {
+                    note = "Error: ${e.message}"
+                }
+                checking = false
+            }
+        }) { Text("Comprobar clave de Gemini") }
         if (note.isNotBlank()) Text(note)
         Text(
             "Las claves se guardan solo en este móvil, en el almacenamiento privado de la app.",

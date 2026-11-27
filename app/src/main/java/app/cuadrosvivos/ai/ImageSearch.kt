@@ -3,8 +3,10 @@ package app.cuadrosvivos.ai
 import android.content.Context
 import app.cuadrosvivos.engine.Renderer
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -15,7 +17,7 @@ import kotlin.math.min
 
 data class Candidate(val url: String, val width: Int, val height: Int, val title: String)
 
-/** Búsqueda de imágenes en internet con la API de Brave y descarga de los resultados. */
+/** Búsqueda de imágenes en internet (Serper o Brave) y descarga de los resultados. */
 object ImageSearch {
     private const val MAX_BYTES = 30L * 1024L * 1024L
     private const val MIN_COVERAGE = 0.25
@@ -25,7 +27,33 @@ object ImageSearch {
         .readTimeout(40, TimeUnit.SECONDS)
         .build()
 
-    fun search(apiKey: String, query: String): List<Candidate> {
+    /** Google Imágenes a través de Serper (2.500 consultas gratis al registrarse). */
+    fun searchSerper(apiKey: String, query: String): List<Candidate> {
+        val payload = JSONObject().put("q", query).put("num", 100)
+        val req = Request.Builder()
+            .url("https://google.serper.dev/images")
+            .header("X-API-KEY", apiKey.trim())
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) throw IOException("Serper ${resp.code}: ${text.take(160)}")
+            val images = JSONObject(text).optJSONArray("images") ?: return emptyList()
+            val out = ArrayList<Candidate>()
+            for (i in 0 until images.length()) {
+                val item = images.optJSONObject(i) ?: continue
+                val imageUrl = item.optString("imageUrl")
+                val w = item.optInt("imageWidth", 0)
+                val h = item.optInt("imageHeight", 0)
+                if (imageUrl.startsWith("http") && w > 0 && h > 0) {
+                    out.add(Candidate(imageUrl, w, h, item.optString("title")))
+                }
+            }
+            return out
+        }
+    }
+
+    fun searchBrave(apiKey: String, query: String): List<Candidate> {
         val url = "https://api.search.brave.com/res/v1/images/search".toHttpUrl().newBuilder()
             .addQueryParameter("q", query)
             .addQueryParameter("count", "100")

@@ -53,6 +53,7 @@ data class Config(
     val frames: List<Frame> = emptyList(),
     val geminiKey: String = "",
     val braveKey: String = "",
+    val serperKey: String = "",
     val textModel: String = "gemini-3.5-flash",
     val imageModel: String = "gemini-3.1-flash-image",
 ) {
@@ -63,6 +64,7 @@ data class Config(
         o.put("frames", arr)
         o.put("geminiKey", geminiKey)
         o.put("braveKey", braveKey)
+        o.put("serperKey", serperKey)
         o.put("textModel", textModel)
         o.put("imageModel", imageModel)
         return o
@@ -80,6 +82,7 @@ data class Config(
                 frames = list,
                 geminiKey = o.optString("geminiKey"),
                 braveKey = o.optString("braveKey"),
+                serperKey = o.optString("serperKey"),
                 textModel = o.optString("textModel", defaults.textModel).ifBlank { defaults.textModel },
                 imageModel = o.optString("imageModel", defaults.imageModel).ifBlank { defaults.imageModel },
             )

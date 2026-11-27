@@ -50,11 +50,6 @@ object Discovery {
         jobs.awaitAll().filterNotNull().toMap()
     }
 
-    private fun looksLikeFrame(name: String): Boolean {
-        val n = name.lowercase()
-        return n.contains("bloomin") || n.contains("eink") || n.contains("e-ink") || n.contains("canvas")
-    }
-
     suspend fun run(ctx: Context, progress: (String) -> Unit): String = withContext(Dispatchers.IO) {
         val prefix = localPrefix(ctx)
         if (prefix == null) {
@@ -67,12 +62,19 @@ object Discovery {
             val spareMacs = ArrayList<String>()
 
             progress("Buscando cuadros por Bluetooth…")
-            val candidates = BleWaker.scan(ctx).filter { looksLikeFrame(it.first) }
+            val nearby = BleWaker.scan(ctx)
+            if (nearby.isEmpty()) Store.log(ctx, "Bluetooth: ${BleWaker.lastDetail}")
+            for (d in nearby.take(25)) {
+                val mark = if (d.isFrame) "CUADRO" else "otro"
+                Store.log(ctx, "BLE $mark · ${d.name.ifBlank { "(sin nombre)" }} · ${d.mac} · ${d.rssi} dBm")
+            }
+            val candidates = nearby.filter { it.isFrame }
             for (candidate in candidates) {
-                val mac = candidate.second
+                val mac = candidate.mac
                 if (known.any { it.bleMac.equals(mac, ignoreCase = true) }) continue
-                progress("Despertando ${candidate.first}…")
-                BleWaker.wake(ctx, mac)
+                progress("Despertando ${candidate.name.ifBlank { mac }}…")
+                val woke = BleWaker.wake(ctx, mac)
+                Store.log(ctx, "Despertar $mac: ${if (woke) "OK" else "fallo"} (${BleWaker.lastDetail})")
                 var fresh: Set<String> = emptySet()
                 for (attempt in 1..6) {
                     delay(5000L)

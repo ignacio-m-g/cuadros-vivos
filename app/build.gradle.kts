@@ -12,8 +12,18 @@ android {
         applicationId = "app.cuadrosvivos"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.2-poc"
+        versionCode = 3
+        versionName = "0.3-poc"
+    }
+
+    signingConfigs {
+        // Clave de depuración fija para que cada compilación se instale encima de la anterior.
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     buildTypes {
