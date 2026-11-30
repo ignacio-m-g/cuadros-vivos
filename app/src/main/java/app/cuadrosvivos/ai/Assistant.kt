@@ -50,15 +50,35 @@ object Assistant {
         if (targets.isEmpty()) throw IOException("No hay cuadros destino")
 
         if (order.mode == "generate") {
-            if (cfg.geminiKey.isBlank()) throw IOException("Para generar hace falta la clave de Gemini en Ajustes")
             val out = ArrayList<Proposal>()
+            // Sin clave de Gemini, o si su cuota de imagen está agotada o no existe, se usa el generador gratuito.
+            var useFree = cfg.geminiKey.isBlank()
             for (frame in targets) {
-                progress("Generando imagen para ${frame.name} con ${cfg.imageModel}… (hasta 2 min)")
-                val bytes = Gemini.generateImage(cfg, order.prompt)
+                var bytes: ByteArray? = null
+                if (!useFree) {
+                    progress("Generando imagen para ${frame.name} con ${cfg.imageModel}… (hasta 2 min)")
+                    try {
+                        bytes = Gemini.generateImage(cfg, order.prompt)
+                    } catch (e: ApiException) {
+                        if (e.code == 429 || e.code == 403 || e.code == 404) {
+                            Store.log(ctx, "Gemini imagen no disponible (${e.code}); se usa el generador gratuito")
+                            useFree = true
+                        } else {
+                            throw e
+                        }
+                    }
+                }
+                var label = "Generada con IA (${cfg.imageModel})"
+                if (bytes == null) {
+                    progress("Generando imagen para ${frame.name} con el generador gratuito… (hasta 2 min)")
+                    // Mitad de la resolución nativa, misma proporción 12:17.
+                    bytes = Pollinations.generate(order.prompt, frame.targetWidth / 2, frame.targetHeight / 2)
+                    label = "Generada con IA (gratuito, calidad de prueba)"
+                }
                 val file = File(ctx.cacheDir, "gen_${System.nanoTime()}.img")
                 file.writeBytes(bytes)
                 if (Renderer.bounds(file) == null) throw IOException("La imagen generada no es válida")
-                out.add(Proposal(frame, file, "Generada con IA"))
+                out.add(Proposal(frame, file, label))
             }
             ProposalSet(out, cursor)
         } else {
