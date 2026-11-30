@@ -9,10 +9,38 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 
 /** Contacto con un cuadro: despertarlo si duerme, leer su estado y subirle una imagen. */
 object Pusher {
     private val mutex = Mutex()
+
+    /** Copia local de la imagen que muestra cada cuadro, para la miniatura. */
+    fun thumbFile(ctx: Context, frameId: String): File {
+        val dir = File(ctx.filesDir, "thumbs")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "$frameId.img")
+    }
+
+    /**
+     * Actualiza la miniatura con lo que el cuadro dice estar mostrando. Si es la última imagen
+     * enviada desde esta app, ya está guardada; si no, se intenta descargar del propio cuadro.
+     */
+    private fun refreshThumb(ctx: Context, frame: Frame, info: JSONObject) {
+        val path = info.optString("image")
+        if (path.isBlank()) return
+        val thumb = thumbFile(ctx, frame.id)
+        val ours = frame.lastFile.isNotBlank() && path.endsWith("/" + frame.lastFile)
+        if (ours && thumb.exists()) return
+        val bytes = FrameClient(frame.ip).fetchImage(path)
+        if (bytes != null) {
+            thumb.writeBytes(bytes)
+        } else if (!ours && thumb.exists()) {
+            // El cuadro muestra otra cosa y no se puede descargar: mejor sin miniatura que una falsa.
+            thumb.delete()
+            Store.log(ctx, "${frame.name}: muestra $path, que no se ha podido descargar para la miniatura")
+        }
+    }
 
     private suspend fun reach(ctx: Context, frame: Frame): JSONObject? {
         val client = FrameClient(frame.ip)
@@ -51,6 +79,7 @@ object Pusher {
                 "${frame.name}: no responde"
             } else {
                 saveInfo(ctx, frame, info)
+                refreshThumb(ctx, frame, info)
                 Store.log(ctx, "${frame.name} deviceInfo: ${info.toString().take(700)}")
                 val w = info.optInt("width", 0)
                 val h = info.optInt("height", 0)
@@ -74,6 +103,7 @@ object Pusher {
                 if (ok) {
                     if (frame.lastFile.isNotBlank()) client.delete(frame.lastFile)
                     Store.updateFrame(ctx, frame.id) { it.copy(lastFile = filename) }
+                    thumbFile(ctx, frame.id).writeBytes(jpeg)
                     Store.log(ctx, "${frame.name}: imagen enviada (${jpeg.size / 1024} KB)")
                 } else {
                     Store.log(ctx, "${frame.name}: fallo al subir la imagen")

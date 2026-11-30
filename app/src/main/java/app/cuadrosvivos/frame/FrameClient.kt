@@ -40,6 +40,28 @@ class FrameClient(private val ip: String) {
         }
     }
 
+    /**
+     * Descarga un fichero de imagen del cuadro por su ruta (p. ej. /gallerys/default/x.jpg).
+     * Esta ruta no está documentada en la API: si el cuadro no la sirve, devuelve null.
+     */
+    fun fetchImage(path: String): ByteArray? {
+        return try {
+            val u = url(path.trim().trimStart('/')).build()
+            http.newCall(Request.Builder().url(u).build()).execute().use { resp ->
+                val body = resp.body
+                val type = resp.header("Content-Type") ?: ""
+                if (!resp.isSuccessful || body == null || type.contains("json") || type.contains("html")) {
+                    null
+                } else {
+                    val bytes = body.bytes()
+                    if (bytes.size > 2000) bytes else null
+                }
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     /** POST /upload con show_now=1: sube el JPEG y lo muestra de inmediato. */
     fun upload(jpeg: ByteArray, filename: String): Boolean {
         return try {

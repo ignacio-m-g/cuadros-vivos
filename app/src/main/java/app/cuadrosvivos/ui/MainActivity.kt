@@ -479,6 +479,17 @@ fun FramesTab(ctx: Context, config: Config, change: ((Config) -> Config) -> Unit
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(frame.name.ifBlank { "(sin nombre)" }, style = MaterialTheme.typography.titleMedium)
+                    val thumb = Pusher.thumbFile(ctx, frame.id)
+                    val bitmap = remember(frame.id, thumb.lastModified()) {
+                        if (thumb.exists()) Renderer.preview(thumb, 500) else null
+                    }
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = null,
+                            modifier = Modifier.fillMaxWidth().height(240.dp),
+                        )
+                    }
                     Text("IP ${frame.ip} · BLE ${frame.bleMac.ifBlank { "—" }}")
                     val battery = if (frame.battery >= 0) "${frame.battery}%" else "—"
                     val origin = if (frame.width > 0) "leído del cuadro" else "por defecto"
