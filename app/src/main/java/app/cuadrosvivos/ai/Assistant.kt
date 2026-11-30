@@ -2,6 +2,7 @@ package app.cuadrosvivos.ai
 
 import android.content.Context
 import app.cuadrosvivos.data.Frame
+import app.cuadrosvivos.data.Gallery
 import app.cuadrosvivos.data.Store
 import app.cuadrosvivos.engine.Renderer
 import app.cuadrosvivos.frame.Pusher
@@ -75,9 +76,12 @@ object Assistant {
                     bytes = Pollinations.generate(order.prompt, frame.targetWidth / 2, frame.targetHeight / 2)
                     label = "Generada con IA (gratuito, calidad de prueba)"
                 }
-                val file = File(ctx.cacheDir, "gen_${System.nanoTime()}.img")
-                file.writeBytes(bytes)
-                if (Renderer.bounds(file) == null) throw IOException("La imagen generada no es válida")
+                // Las generadas se guardan siempre en la biblioteca: cuestan dinero y se pueden reutilizar.
+                val file = Gallery.addBytes(ctx, bytes, order.prompt.take(160))
+                if (Renderer.bounds(file) == null) {
+                    Gallery.delete(ctx, file)
+                    throw IOException("La imagen generada no es válida")
+                }
                 out.add(Proposal(frame, file, label))
             }
             ProposalSet(out, cursor)
@@ -136,7 +140,11 @@ object Assistant {
                     bytes
                 }
             }
-            if (jpeg != null && Pusher.push(ctx, p.frame, jpeg)) sent++
+            if (jpeg != null && Pusher.push(ctx, p.frame, jpeg)) {
+                sent++
+                // Lo enviado también queda en la biblioteca (salvo que venga de una escena guardada).
+                if (!p.file.path.contains("/scenes/")) Gallery.addCopy(ctx, p.file, p.label)
+            }
         }
         return "Enviadas $sent de ${proposals.size}. El cuadro tarda en torno a medio minuto en repintar."
     }

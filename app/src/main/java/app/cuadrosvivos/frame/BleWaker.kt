@@ -23,20 +23,23 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 
 /** Dispositivo visto en un escaneo. isFrame: anuncia el servicio f000 o su nombre parece de un cuadro. */
 data class BleDevice(val name: String, val mac: String, val isFrame: Boolean, val rssi: Int)
 
 /**
- * Despierta el cuadro por Bluetooth LE escribiendo 0x01 (con respuesta) en la característica
- * f001 del servicio f000, igual que la integración bloomin8_bt_wake.
+ * Despierta el cuadro por Bluetooth LE con un pulso 0x01-0x00 en la característica f001 del
+ * servicio f000, como hace la integración oficial de Home Assistant.
  */
 @SuppressLint("MissingPermission")
 @Suppress("DEPRECATION")
 object BleWaker {
     private val SERVICE_UUID: UUID = UUID.fromString("0000f000-0000-1000-8000-00805f9b34fb")
+    private val ALT_SERVICE_UUID: UUID = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
     private val WAKE_UUID: UUID = UUID.fromString("0000f001-0000-1000-8000-00805f9b34fb")
+    private const val MANUFACTURER_ID = 0x013F
 
     /** Explicación del último intento, para el registro. */
     @Volatile
@@ -67,8 +70,10 @@ object BleWaker {
     }
 
     private fun looksLikeFrame(result: ScanResult, name: String): Boolean {
-        val uuids = result.scanRecord?.serviceUuids
-        if (uuids != null && uuids.any { it.uuid == SERVICE_UUID }) return true
+        val record = result.scanRecord
+        val uuids = record?.serviceUuids
+        if (uuids != null && uuids.any { it.uuid == SERVICE_UUID || it.uuid == ALT_SERVICE_UUID }) return true
+        if (record?.getManufacturerSpecificData(MANUFACTURER_ID) != null) return true
         val n = name.lowercase()
         return n.contains("bloomin") || n.contains("eink") || n.contains("e-ink") ||
             n.contains("canvas") || n.contains("arpobot")
@@ -147,12 +152,31 @@ object BleWaker {
         return null
     }
 
+    /** Escribe un byte en f001, sin respuesta si la característica lo admite (como la app oficial). */
+    private fun writeByte(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic, value: Int): Boolean {
+        val noResponse = (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        val type = if (noResponse) {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        }
+        val payload = byteArrayOf(value.toByte())
+        return if (Build.VERSION.SDK_INT >= 33) {
+            gatt.writeCharacteristic(ch, payload, type) == BluetoothStatusCodes.SUCCESS
+        } else {
+            ch.writeType = type
+            ch.value = payload
+            gatt.writeCharacteristic(ch)
+        }
+    }
+
     private suspend fun connectAndWrite(ctx: Context, device: BluetoothDevice): Boolean {
         var gattRef: BluetoothGatt? = null
         val result = withTimeoutOrNull(15_000L) {
             suspendCancellableCoroutine<Boolean> { cont ->
                 val done = AtomicBoolean(false)
                 val writeStarted = AtomicBoolean(false)
+                val pulseStep = AtomicInteger(0)
                 fun finish(ok: Boolean, detail: String) {
                     if (done.compareAndSet(false, true)) {
                         lastDetail = detail
@@ -181,22 +205,11 @@ object BleWaker {
                             finish(false, "sin característica f001 (servicios: $services)")
                             return
                         }
-                        val props = ch.properties
-                        val canWriteWithResponse = (props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
-                        val type = if (canWriteWithResponse) {
-                            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        if (writeByte(gatt, ch, 0x01)) {
+                            writeStarted.set(true)
                         } else {
-                            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                            finish(false, "la escritura no arrancó")
                         }
-                        val payload = byteArrayOf(0x01)
-                        val started = if (Build.VERSION.SDK_INT >= 33) {
-                            gatt.writeCharacteristic(ch, payload, type) == BluetoothStatusCodes.SUCCESS
-                        } else {
-                            ch.writeType = type
-                            ch.value = payload
-                            gatt.writeCharacteristic(ch)
-                        }
-                        if (started) writeStarted.set(true) else finish(false, "la escritura no arrancó")
                     }
 
                     override fun onCharacteristicWrite(
@@ -204,10 +217,15 @@ object BleWaker {
                         characteristic: BluetoothGattCharacteristic,
                         status: Int,
                     ) {
-                        if (status == BluetoothGatt.GATT_SUCCESS) {
-                            finish(true, "escritura confirmada")
-                        } else {
+                        if (status != BluetoothGatt.GATT_SUCCESS) {
                             finish(false, "escritura rechazada (estado $status)")
+                            return
+                        }
+                        // El despertar es un pulso: 0x01 y, a continuación, 0x00.
+                        if (pulseStep.getAndIncrement() == 0) {
+                            if (!writeByte(gatt, characteristic, 0x00)) finish(true, "0x01 enviado; 0x00 no arrancó")
+                        } else {
+                            finish(true, "pulso 0x01-0x00 confirmado")
                         }
                     }
                 }

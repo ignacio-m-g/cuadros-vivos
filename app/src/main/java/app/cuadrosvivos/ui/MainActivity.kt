@@ -2,6 +2,8 @@ package app.cuadrosvivos.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -29,8 +31,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -53,6 +55,7 @@ import app.cuadrosvivos.ai.Order
 import app.cuadrosvivos.ai.Proposal
 import app.cuadrosvivos.data.Config
 import app.cuadrosvivos.data.Frame
+import app.cuadrosvivos.data.Gallery
 import app.cuadrosvivos.data.Scene
 import app.cuadrosvivos.data.Scenes
 import app.cuadrosvivos.data.Store
@@ -63,6 +66,7 @@ import app.cuadrosvivos.frame.Discovery
 import app.cuadrosvivos.frame.Pusher
 import app.cuadrosvivos.update.SelfUpdate
 import app.cuadrosvivos.update.UpdateInfo
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -96,7 +100,7 @@ fun App() {
     var updateStatus by remember { mutableStateOf("") }
     LaunchedEffect(Unit) { update = SelfUpdate.check(ctx) }
 
-    val titles = listOf("Pedir", "Escenas", "Cuadros", "Ajustes", "Log")
+    val titles = listOf("Pedir", "Biblioteca", "Escenas", "Cuadros", "Ajustes", "Log")
     Scaffold { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
             val pending = update
@@ -112,16 +116,17 @@ fun App() {
                     }) { Text("Actualizar") }
                 }
             }
-            TabRow(selectedTabIndex = tab) {
+            ScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp) {
                 titles.forEachIndexed { i, title ->
                     Tab(selected = tab == i, onClick = { tab = i }, text = { Text(title) })
                 }
             }
             when (tab) {
-                0 -> AskTab(ctx, reload)
-                1 -> ScenesTab(ctx, reload)
-                2 -> FramesTab(ctx, config, change, reload)
-                3 -> SettingsTab(config, change)
+                0 -> AskTab(ctx, scope, reload)
+                1 -> LibraryTab(ctx, scope, config, reload)
+                2 -> ScenesTab(ctx, scope, reload)
+                3 -> FramesTab(ctx, config, change, reload)
+                4 -> SettingsTab(config, change)
                 else -> LogTab(ctx)
             }
         }
@@ -130,15 +135,24 @@ fun App() {
 
 // ---------------------------------------------------------------- Pedir
 
+/** Estado de la pestaña Pedir fuera de la composición: sobrevive al cambiar de pestaña. */
+object AskState {
+    var text by mutableStateOf("")
+    var busy by mutableStateOf(false)
+    var status by mutableStateOf("")
+    var order by mutableStateOf<Order?>(null)
+    var proposals by mutableStateOf(listOf<Proposal>())
+    var cursor by mutableIntStateOf(0)
+}
+
 @Composable
-fun AskTab(ctx: Context, reload: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var text by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("") }
-    var order by remember { mutableStateOf<Order?>(null) }
-    var proposals by remember { mutableStateOf(listOf<Proposal>()) }
-    var cursor by remember { mutableIntStateOf(0) }
+fun AskTab(ctx: Context, scope: CoroutineScope, reload: () -> Unit) {
+    var text by AskState::text
+    var busy by AskState::busy
+    var status by AskState::status
+    var order by AskState::order
+    var proposals by AskState::proposals
+    var cursor by AskState::cursor
     var sceneName by remember { mutableStateOf("") }
 
     // Interpreta la orden (si es nueva) y prepara propuestas a partir de la posición indicada.
@@ -270,6 +284,62 @@ fun AskTab(ctx: Context, reload: () -> Unit) {
     }
 }
 
+// ---------------------------------------------------------------- Biblioteca
+
+@Composable
+fun LibraryTab(ctx: Context, scope: CoroutineScope, config: Config, reload: () -> Unit) {
+    var items by remember { mutableStateOf(Gallery.list(ctx)) }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            "Aquí quedan guardadas las imágenes generadas y las que envías a un cuadro. Reenviarlas no cuesta nada.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (status.isNotBlank()) Text(status)
+        if (items.isEmpty()) Text("La biblioteca está vacía.")
+        for (item in items.take(30)) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val bitmap = remember(item.file.path) { Renderer.preview(item.file, 500) }
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = null,
+                            modifier = Modifier.fillMaxWidth().height(240.dp),
+                        )
+                    }
+                    if (item.label.isNotBlank()) Text(item.label, style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (frame in config.frames) {
+                            OutlinedButton(enabled = !busy, onClick = {
+                                busy = true
+                                scope.launch {
+                                    status = try {
+                                        Assistant.send(ctx, listOf(Proposal(frame, item.file, item.label))) { status = it }
+                                    } catch (e: Exception) {
+                                        "Error: ${e.message}"
+                                    }
+                                    reload()
+                                    busy = false
+                                }
+                            }) { Text("A ${frame.name.ifBlank { "cuadro" }}") }
+                        }
+                        TextButton(enabled = !busy, onClick = {
+                            Gallery.delete(ctx, item.file)
+                            items = Gallery.list(ctx)
+                        }) { Text("Borrar") }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- Escenas
 
 /** Convierte una escena guardada en envíos, emparejando cada imagen con su cuadro actual. */
@@ -284,8 +354,7 @@ fun sceneProposals(ctx: Context, scene: Scene): List<Proposal> {
 }
 
 @Composable
-fun ScenesTab(ctx: Context, reload: () -> Unit) {
-    val scope = rememberCoroutineScope()
+fun ScenesTab(ctx: Context, scope: CoroutineScope, reload: () -> Unit) {
     var scenes by remember { mutableStateOf(Scenes.list(ctx)) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
@@ -587,7 +656,13 @@ fun LogTab(ctx: Context) {
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        OutlinedButton(onClick = { text = Store.readLog(ctx) }) { Text("Refrescar") }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { text = Store.readLog(ctx) }) { Text("Refrescar") }
+            OutlinedButton(onClick = {
+                val clipboard = ctx.getSystemService(ClipboardManager::class.java)
+                clipboard?.setPrimaryClip(ClipData.newPlainText("Cuadros Vivos", Store.readLog(ctx)))
+            }) { Text("Copiar todo") }
+        }
         Text(text.ifBlank { "Sin actividad todavía." }, style = MaterialTheme.typography.bodySmall)
     }
 }
