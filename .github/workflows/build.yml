@@ -14,7 +14,7 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
-      - run: chmod +x gradlew && ./gradlew --no-daemon assembleDebug
+      - run: chmod +x gradlew && echo "CODE=$((100 + GITHUB_RUN_NUMBER))" >> $GITHUB_ENV && ./gradlew --no-daemon assembleDebug -PbuildNumber=$GITHUB_RUN_NUMBER
       - run: cp app/build/outputs/apk/debug/app-debug.apk cuadros-vivos.apk
       - uses: actions/upload-artifact@v4
         with:
@@ -25,4 +25,5 @@ jobs:
         with:
           tag_name: poc
           name: POC (última compilación)
+          body: ${{ env.CODE }}
           files: cuadros-vivos.apk

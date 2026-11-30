@@ -34,12 +34,14 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -51,12 +53,16 @@ import app.cuadrosvivos.ai.Order
 import app.cuadrosvivos.ai.Proposal
 import app.cuadrosvivos.data.Config
 import app.cuadrosvivos.data.Frame
+import app.cuadrosvivos.data.Scene
+import app.cuadrosvivos.data.Scenes
 import app.cuadrosvivos.data.Store
 import app.cuadrosvivos.engine.Renderer
 import app.cuadrosvivos.frame.BleDevice
 import app.cuadrosvivos.frame.BleWaker
 import app.cuadrosvivos.frame.Discovery
 import app.cuadrosvivos.frame.Pusher
+import app.cuadrosvivos.update.SelfUpdate
+import app.cuadrosvivos.update.UpdateInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -85,9 +91,27 @@ fun App() {
     }
     val reload: () -> Unit = { config = Store.load(ctx) }
 
-    val titles = listOf("Pedir", "Cuadros", "Ajustes", "Registro")
+    val scope = rememberCoroutineScope()
+    var update by remember { mutableStateOf<UpdateInfo?>(null) }
+    var updateStatus by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) { update = SelfUpdate.check(ctx) }
+
+    val titles = listOf("Pedir", "Escenas", "Cuadros", "Ajustes", "Log")
     Scaffold { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
+            val pending = update
+            if (pending != null) {
+                Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        updateStatus.ifBlank { "Hay una versión nueva (compilación ${pending.build})" },
+                        Modifier.weight(1f),
+                    )
+                    TextButton(onClick = {
+                        updateStatus = "Descargando…"
+                        scope.launch { updateStatus = SelfUpdate.install(ctx, pending) }
+                    }) { Text("Actualizar") }
+                }
+            }
             TabRow(selectedTabIndex = tab) {
                 titles.forEachIndexed { i, title ->
                     Tab(selected = tab == i, onClick = { tab = i }, text = { Text(title) })
@@ -95,8 +119,9 @@ fun App() {
             }
             when (tab) {
                 0 -> AskTab(ctx, reload)
-                1 -> FramesTab(ctx, config, change, reload)
-                2 -> SettingsTab(config, change)
+                1 -> ScenesTab(ctx, reload)
+                2 -> FramesTab(ctx, config, change, reload)
+                3 -> SettingsTab(config, change)
                 else -> LogTab(ctx)
             }
         }
@@ -114,6 +139,7 @@ fun AskTab(ctx: Context, reload: () -> Unit) {
     var order by remember { mutableStateOf<Order?>(null) }
     var proposals by remember { mutableStateOf(listOf<Proposal>()) }
     var cursor by remember { mutableIntStateOf(0) }
+    var sceneName by remember { mutableStateOf("") }
 
     // Interpreta la orden (si es nueva) y prepara propuestas a partir de la posición indicada.
     val prepare: (String, Order?, Int) -> Unit = { spoken, known, from ->
@@ -121,6 +147,12 @@ fun AskTab(ctx: Context, reload: () -> Unit) {
             busy = true
             scope.launch {
                 try {
+                    val scene = if (known == null) Scenes.match(ctx, spoken) else null
+                    if (scene != null) {
+                        status = "Aplicando la escena «${scene.name}»…"
+                        status = Assistant.send(ctx, sceneProposals(ctx, scene)) { status = it }
+                        reload()
+                    } else {
                     var current = known
                     if (current == null) {
                         status = "Interpretando la orden…"
@@ -132,6 +164,7 @@ fun AskTab(ctx: Context, reload: () -> Unit) {
                     proposals = result.proposals
                     cursor = result.cursor
                     status = if (current.mode == "search") "Búsqueda: «${current.query}»" else "Imágenes generadas"
+                    }
                 } catch (e: Exception) {
                     status = "Error: ${e.message}"
                 }
@@ -219,6 +252,89 @@ fun AskTab(ctx: Context, reload: () -> Unit) {
                     order = null
                     status = ""
                 }) { Text("Descartar") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    sceneName, { sceneName = it },
+                    label = { Text("Guardar como escena") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(enabled = sceneName.isNotBlank(), onClick = {
+                    val saved = Scenes.save(ctx, sceneName.trim(), proposals.map { Pair(it.frame, it.file) })
+                    status = "Escena «${saved.name}» guardada"
+                    sceneName = ""
+                }) { Text("Guardar") }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Escenas
+
+/** Convierte una escena guardada en envíos, emparejando cada imagen con su cuadro actual. */
+fun sceneProposals(ctx: Context, scene: Scene): List<Proposal> {
+    val frames = Store.load(ctx).frames.associateBy { it.id }
+    val out = ArrayList<Proposal>()
+    for (item in Scenes.files(ctx, scene)) {
+        val frame = frames[item.first]
+        if (frame != null) out.add(Proposal(frame, item.second, scene.name))
+    }
+    return out
+}
+
+@Composable
+fun ScenesTab(ctx: Context, reload: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var scenes by remember { mutableStateOf(Scenes.list(ctx)) }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            "Las escenas se guardan desde «Pedir», tras buscar o generar. También por voz: «pon la escena Navidad».",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (status.isNotBlank()) Text(status)
+        if (scenes.isEmpty()) Text("Todavía no hay escenas guardadas.")
+        for (scene in scenes) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(scene.name, style = MaterialTheme.typography.titleMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (item in Scenes.files(ctx, scene)) {
+                            val bitmap = remember(item.second.path) { Renderer.preview(item.second, 300) }
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap.asImageBitmap(),
+                                    contentDescription = null,
+                                    modifier = Modifier.height(140.dp),
+                                )
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(enabled = !busy, onClick = {
+                            busy = true
+                            scope.launch {
+                                status = try {
+                                    Assistant.send(ctx, sceneProposals(ctx, scene)) { status = it }
+                                } catch (e: Exception) {
+                                    "Error: ${e.message}"
+                                }
+                                reload()
+                                busy = false
+                            }
+                        }) { Text("Aplicar") }
+                        TextButton(enabled = !busy, onClick = {
+                            Scenes.delete(ctx, scene.id)
+                            scenes = Scenes.list(ctx)
+                        }) { Text("Borrar") }
+                    }
+                }
             }
         }
     }

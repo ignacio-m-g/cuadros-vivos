@@ -12,8 +12,8 @@ android {
         applicationId = "app.cuadrosvivos"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4-poc"
+        versionCode = 100 + ((project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 0)
+        versionName = "0.5-poc"
     }
 
     signingConfigs {
