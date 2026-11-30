@@ -54,7 +54,7 @@ object Pusher {
         val woke = BleWaker.wake(ctx, frame.bleMac)
         Store.log(ctx, "${frame.name}: despertar por Bluetooth ${if (woke) "OK" else "fallo"} (${BleWaker.lastDetail})")
         // Tras despertar, el cuadro tarda unos segundos en volver a la Wi-Fi.
-        repeat(15) {
+        repeat(20) {
             delay(3000L)
             val info = client.deviceInfo()
             if (info != null) return info

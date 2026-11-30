@@ -14,7 +14,21 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
-      - run: chmod +x gradlew && echo "CODE=$((100 + GITHUB_RUN_NUMBER))" >> $GITHUB_ENV && ./gradlew --no-daemon assembleDebug -PbuildNumber=$GITHUB_RUN_NUMBER
+      - name: Compilar
+        shell: bash
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          echo "CODE=$((100 + GITHUB_RUN_NUMBER))" >> $GITHUB_ENV
+          ./gradlew --no-daemon assembleDebug -PbuildNumber=$GITHUB_RUN_NUMBER 2>&1 | tee build.log
+      - name: Publicar errores de compilación
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          { echo "run $GITHUB_RUN_NUMBER sha $GITHUB_SHA"; grep -E "^e: |error:|FAILED|What went wrong" -A2 build.log | head -150; } > errs.txt
+          gh release view buildlog >/dev/null 2>&1 || gh release create buildlog --prerelease --title "Registro de compilación" --notes "-"
+          gh release edit buildlog --notes-file errs.txt
       - run: cp app/build/outputs/apk/debug/app-debug.apk cuadros-vivos.apk
       - uses: actions/upload-artifact@v4
         with:

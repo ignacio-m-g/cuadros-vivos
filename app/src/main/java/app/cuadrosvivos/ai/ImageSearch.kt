@@ -15,21 +15,38 @@ import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.min
 
-data class Candidate(val url: String, val width: Int, val height: Int, val title: String)
+data class Candidate(
+    val url: String,
+    val width: Int,
+    val height: Int,
+    val title: String,
+    val thumbUrl: String,
+)
 
-/** Búsqueda de imágenes en internet (Serper o Brave) y descarga de los resultados. */
+/** Búsqueda de imágenes en internet (Serper o Brave), puntuación y descarga. */
 object ImageSearch {
-    private const val MAX_BYTES = 30L * 1024L * 1024L
-    private const val MIN_COVERAGE = 0.25
+    private const val MAX_BYTES = 40L * 1024L * 1024L
+    private const val MIN_COVERAGE = 0.3
+
+    /** Palabras en el título que suelen indicar foto de producto y no la obra limpia. */
+    private val suspicious = listOf(
+        "unboxing", "mockup", "mock-up", "framed", "in frame", "on wall", "t-shirt", "shirt", "mug",
+        "sticker", "puzzle", "review", "amazon", "ebay", "etsy", "aliexpress", "for sale", "buy ",
+        "box art", "boxed", "3d print", "canvas print", "wall art", "home decor", "phone case",
+    )
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(40, TimeUnit.SECONDS)
         .build()
 
-    /** Google Imágenes a través de Serper (2.500 consultas gratis al registrarse). */
-    fun searchSerper(apiKey: String, query: String): List<Candidate> {
+    /**
+     * Google Imágenes a través de Serper. Con large=true pide solo imágenes grandes y de la
+     * orientación del cuadro, que es lo que más acerca los resultados a la resolución nativa.
+     */
+    fun searchSerper(apiKey: String, query: String, large: Boolean, tall: Boolean): List<Candidate> {
         val payload = JSONObject().put("q", query).put("num", 100)
+        if (large) payload.put("tbs", if (tall) "isz:l,iar:t" else "isz:l,iar:w")
         val req = Request.Builder()
             .url("https://google.serper.dev/images")
             .header("X-API-KEY", apiKey.trim())
@@ -46,7 +63,7 @@ object ImageSearch {
                 val w = item.optInt("imageWidth", 0)
                 val h = item.optInt("imageHeight", 0)
                 if (imageUrl.startsWith("http") && w > 0 && h > 0) {
-                    out.add(Candidate(imageUrl, w, h, item.optString("title")))
+                    out.add(Candidate(imageUrl, w, h, item.optString("title"), item.optString("thumbnailUrl")))
                 }
             }
             return out
@@ -75,8 +92,9 @@ object ImageSearch {
                 val imageUrl = props.optString("url")
                 val w = props.optInt("width", 0)
                 val h = props.optInt("height", 0)
+                val thumb = item.optJSONObject("thumbnail")?.optString("src") ?: ""
                 if (imageUrl.startsWith("http") && w > 0 && h > 0) {
-                    out.add(Candidate(imageUrl, w, h, item.optString("title")))
+                    out.add(Candidate(imageUrl, w, h, item.optString("title"), thumb))
                 }
             }
             return out
@@ -90,7 +108,7 @@ object ImageSearch {
 
     /**
      * Ordena de mejor a peor para un cuadro de targetW x targetH: penaliza la diferencia de
-     * proporción (recorte) y la falta de resolución respecto a la nativa.
+     * proporción (recorte), la falta de resolución y los títulos con pinta de foto de producto.
      */
     fun rank(candidates: List<Candidate>, targetW: Int, targetH: Int): List<Candidate> {
         val targetAspect = targetW / targetH.toDouble()
@@ -99,32 +117,51 @@ object ImageSearch {
             .distinctBy { it.url }
             .sortedBy { c ->
                 val aspectError = abs(ln((c.width / c.height.toDouble()) / targetAspect))
-                aspectError * 2.0 + (1.0 - coverage(c.width, c.height, targetW, targetH))
+                val title = c.title.lowercase()
+                val penalty = if (suspicious.any { title.contains(it) }) 1.0 else 0.0
+                aspectError * 2.0 + (1.0 - coverage(c.width, c.height, targetW, targetH)) * 1.5 + penalty
             }
     }
 
-    /** Descarga a la caché de la app y comprueba que es una imagen decodificable y suficiente. */
+    private fun fetchTo(url: String, file: File): Boolean {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android) CuadrosVivos/0.9")
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val body = resp.body
+            if (!resp.isSuccessful || body == null || body.contentLength() > MAX_BYTES) return false
+            body.byteStream().use { input -> file.outputStream().use { input.copyTo(it) } }
+            return true
+        }
+    }
+
+    /** Miniatura del resultado, para enseñarla en la bandeja y pasarla al revisor. */
+    fun downloadThumb(ctx: Context, candidate: Candidate): File? {
+        if (!candidate.thumbUrl.startsWith("http")) return null
+        return try {
+            val file = File(ctx.cacheDir, "th_${System.nanoTime()}.img")
+            if (fetchTo(candidate.thumbUrl, file) && Renderer.bounds(file) != null) {
+                file
+            } else {
+                file.delete()
+                null
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Imagen completa; se comprueba que es decodificable y con resolución suficiente. */
     fun download(ctx: Context, candidate: Candidate, targetW: Int, targetH: Int): File? {
         return try {
-            val req = Request.Builder()
-                .url(candidate.url)
-                .header("User-Agent", "Mozilla/5.0 (Linux; Android) CuadrosVivos/0.2")
-                .build()
-            http.newCall(req).execute().use { resp ->
-                val body = resp.body
-                if (!resp.isSuccessful || body == null || body.contentLength() > MAX_BYTES) {
-                    null
-                } else {
-                    val file = File(ctx.cacheDir, "cand_${System.nanoTime()}.img")
-                    body.byteStream().use { input -> file.outputStream().use { input.copyTo(it) } }
-                    val size = Renderer.bounds(file)
-                    if (size != null && coverage(size.first, size.second, targetW, targetH) >= MIN_COVERAGE) {
-                        file
-                    } else {
-                        file.delete()
-                        null
-                    }
-                }
+            val file = File(ctx.cacheDir, "cand_${System.nanoTime()}.img")
+            val size = if (fetchTo(candidate.url, file)) Renderer.bounds(file) else null
+            if (size != null && coverage(size.first, size.second, targetW, targetH) >= MIN_COVERAGE) {
+                file
+            } else {
+                file.delete()
+                null
             }
         } catch (e: Exception) {
             null

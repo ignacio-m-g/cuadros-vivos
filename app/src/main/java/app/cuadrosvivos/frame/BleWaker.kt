@@ -172,7 +172,7 @@ object BleWaker {
 
     private suspend fun connectAndWrite(ctx: Context, device: BluetoothDevice): Boolean {
         var gattRef: BluetoothGatt? = null
-        val result = withTimeoutOrNull(15_000L) {
+        val result = withTimeoutOrNull(25_000L) {
             suspendCancellableCoroutine<Boolean> { cont ->
                 val done = AtomicBoolean(false)
                 val writeStarted = AtomicBoolean(false)
@@ -243,7 +243,7 @@ object BleWaker {
         } catch (e: Exception) {
             // nada
         }
-        if (result == null) lastDetail = "sin respuesta en 15 s"
+        if (result == null) lastDetail = "sin respuesta en 25 s"
         return result == true
     }
 
@@ -262,12 +262,12 @@ object BleWaker {
             lastDetail = "MAC no válida"
             return false
         }
-        val seen = find(ctx, address, 10_000L)
+        val seen = find(ctx, address, 20_000L)
         val device = seen ?: bt.getRemoteDevice(address)
         val prefix = if (seen != null) "visto en escaneo" else "no visto en escaneo"
 
         var ok = false
-        for (attempt in 1..2) {
+        for (attempt in 1..3) {
             ok = connectAndWrite(ctx, device)
             if (ok) break
             delay(1000L)

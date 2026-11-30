@@ -1,27 +1,47 @@
 package app.cuadrosvivos.ui
 
-import android.Manifest
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -31,46 +51,61 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import app.cuadrosvivos.ai.Assistant
-import app.cuadrosvivos.ai.Gemini
-import app.cuadrosvivos.ai.Order
-import app.cuadrosvivos.ai.Proposal
+import app.cuadrosvivos.ai.Pending
+import app.cuadrosvivos.ai.TrayItem
 import app.cuadrosvivos.data.Config
 import app.cuadrosvivos.data.Frame
 import app.cuadrosvivos.data.Gallery
 import app.cuadrosvivos.data.Scene
+import app.cuadrosvivos.data.SceneEntry
 import app.cuadrosvivos.data.Scenes
 import app.cuadrosvivos.data.Store
 import app.cuadrosvivos.engine.Renderer
-import app.cuadrosvivos.frame.BleDevice
-import app.cuadrosvivos.frame.BleWaker
-import app.cuadrosvivos.frame.Discovery
 import app.cuadrosvivos.frame.Pusher
 import app.cuadrosvivos.update.SelfUpdate
 import app.cuadrosvivos.update.UpdateInfo
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.util.UUID
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /** Se incrementa cada vez que la app vuelve a primer plano, para volver a buscar actualizaciones. */
 val resumeTick = mutableIntStateOf(0)
@@ -86,112 +121,186 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             MaterialTheme {
-                App()
+                Root()
             }
         }
     }
 }
 
+/** Estado de la pared fuera de la composición: sobrevive a entrar y salir de la configuración. */
+object Wall {
+    var text by mutableStateOf("")
+    var busy by mutableStateOf(false)
+    var status by mutableStateOf("")
+    var results by mutableStateOf(listOf<TrayItem>())
+    var pending by mutableStateOf(mapOf<String, Pending>())
+    var segment by mutableIntStateOf(0)
+    var tick by mutableIntStateOf(0)
+}
+
 @Composable
-fun App() {
+fun Root() {
     val ctx = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
     var config by remember { mutableStateOf(Store.load(ctx)) }
-    var tab by remember { mutableIntStateOf(0) }
+    var showSettings by remember { mutableStateOf(false) }
 
     val change: ((Config) -> Config) -> Unit = { transform ->
         config = Store.update(ctx, transform)
     }
-    val reload: () -> Unit = { config = Store.load(ctx) }
+    val reload: () -> Unit = {
+        config = Store.load(ctx)
+        Wall.tick = Wall.tick + 1
+    }
 
-    val scope = rememberCoroutineScope()
-    var update by remember { mutableStateOf<UpdateInfo?>(null) }
-    var updateStatus by remember { mutableStateOf("") }
-    LaunchedEffect(resumeTick.intValue) { update = SelfUpdate.check(ctx) }
+    if (showSettings) {
+        BackHandler {
+            showSettings = false
+            reload()
+        }
+        SettingsScreen(ctx, config, change, reload) {
+            showSettings = false
+            reload()
+        }
+    } else {
+        WallScreen(ctx, scope, config, reload) { showSettings = true }
+    }
+}
 
-    val titles = listOf("Pedir", "Biblioteca", "Escenas", "Cuadros", "Ajustes", "Log")
+// ---------------------------------------------------------------- Configuración
+
+@Composable
+fun SettingsScreen(
+    ctx: Context,
+    config: Config,
+    change: ((Config) -> Config) -> Unit,
+    reload: () -> Unit,
+    onBack: () -> Unit,
+) {
+    var tab by remember { mutableIntStateOf(if (config.frames.isEmpty()) 0 else 1) }
+    val titles = listOf("Cuadros", "Ajustes", "Log")
     Scaffold { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
-            val pending = update
-            if (pending != null) {
-                Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        updateStatus.ifBlank { "Hay una versión nueva (compilación ${pending.build})" },
-                        Modifier.weight(1f),
-                    )
-                    TextButton(onClick = {
-                        updateStatus = "Descargando…"
-                        scope.launch { updateStatus = SelfUpdate.install(ctx, pending) }
-                    }) { Text("Actualizar") }
-                }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onBack) { Text("← Volver") }
+                Text("Configuración", style = MaterialTheme.typography.titleMedium)
             }
-            ScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp) {
+            TabRow(selectedTabIndex = tab) {
                 titles.forEachIndexed { i, title ->
                     Tab(selected = tab == i, onClick = { tab = i }, text = { Text(title) })
                 }
             }
             when (tab) {
-                0 -> AskTab(ctx, scope, reload)
-                1 -> LibraryTab(ctx, scope, config, reload)
-                2 -> ScenesTab(ctx, scope, reload)
-                3 -> FramesTab(ctx, config, change, reload)
-                4 -> SettingsTab(config, change)
+                0 -> FramesTab(ctx, config, change, reload)
+                1 -> SettingsTab(config, change)
                 else -> LogTab(ctx)
             }
         }
     }
 }
 
-// ---------------------------------------------------------------- Pedir
+// ---------------------------------------------------------------- Pared
 
-/** Estado de la pestaña Pedir fuera de la composición: sobrevive al cambiar de pestaña. */
-object AskState {
-    var text by mutableStateOf("")
-    var busy by mutableStateOf(false)
-    var status by mutableStateOf("")
-    var order by mutableStateOf<Order?>(null)
-    var proposals by mutableStateOf(listOf<Proposal>())
-    var cursor by mutableIntStateOf(0)
+fun scenePendings(config: Config, scene: Scene): List<Pair<Frame, Pending>> {
+    val frames = config.frames.associateBy { it.id }
+    val out = ArrayList<Pair<Frame, Pending>>()
+    for (entry in scene.entries) {
+        val frame = frames[entry.frameId] ?: continue
+        val item = TrayItem(id = entry.file.path, thumb = entry.file, full = entry.file, candidate = null, label = scene.name)
+        out.add(Pair(frame, Pending(item, entry.file, entry.cx, entry.cy, entry.zoom)))
+    }
+    return out
 }
 
 @Composable
-fun AskTab(ctx: Context, scope: CoroutineScope, reload: () -> Unit) {
-    var text by AskState::text
-    var busy by AskState::busy
-    var status by AskState::status
-    var order by AskState::order
-    var proposals by AskState::proposals
-    var cursor by AskState::cursor
-    var sceneName by remember { mutableStateOf("") }
+fun WallScreen(
+    ctx: Context,
+    scope: CoroutineScope,
+    config: Config,
+    reload: () -> Unit,
+    onSettings: () -> Unit,
+) {
+    var update by remember { mutableStateOf<UpdateInfo?>(null) }
+    var updateStatus by remember { mutableStateOf("") }
+    LaunchedEffect(resumeTick.intValue) { update = SelfUpdate.check(ctx) }
 
-    // Interpreta la orden (si es nueva) y prepara propuestas a partir de la posición indicada.
-    val prepare: (String, Order?, Int) -> Unit = { spoken, known, from ->
-        if (!busy && (spoken.isNotBlank() || known != null)) {
-            busy = true
+    var dragItem by remember { mutableStateOf<TrayItem?>(null) }
+    var dragPos by remember { mutableStateOf(Offset.Zero) }
+    val frameBounds = remember { mutableStateMapOf<String, Rect>() }
+    var openItem by remember { mutableStateOf<TrayItem?>(null) }
+    var adjustFrameId by remember { mutableStateOf<String?>(null) }
+    var askSceneName by remember { mutableStateOf(false) }
+    var gallery by remember { mutableStateOf(Gallery.list(ctx)) }
+    var scenes by remember { mutableStateOf(Scenes.list(ctx)) }
+
+    // Lanza una tarea larga en el ámbito de la app; una sola a la vez.
+    val launchTask: (suspend () -> Unit) -> Unit = { block ->
+        if (!Wall.busy) {
+            Wall.busy = true
             scope.launch {
                 try {
-                    val scene = if (known == null) Scenes.match(ctx, spoken) else null
-                    if (scene != null) {
-                        status = "Aplicando la escena «${scene.name}»…"
-                        status = Assistant.send(ctx, sceneProposals(ctx, scene)) { status = it }
-                        reload()
-                    } else {
-                    var current = known
-                    if (current == null) {
-                        status = "Interpretando la orden…"
-                        Assistant.clearCache(ctx)
-                        current = Assistant.interpret(ctx, spoken)
-                    }
-                    order = current
-                    val result = Assistant.propose(ctx, current, from) { status = it }
-                    proposals = result.proposals
-                    cursor = result.cursor
-                    status = if (current.mode == "search") "Búsqueda: «${current.query}»" else "Imágenes generadas"
-                    }
+                    block()
                 } catch (e: Exception) {
-                    status = "Error: ${e.message}"
+                    Wall.status = "Error: ${e.message}"
                 }
-                busy = false
+                Wall.busy = false
+                gallery = Gallery.list(ctx)
             }
+        }
+    }
+
+    val assign: (TrayItem, Frame) -> Unit = { item, frame ->
+        launchTask {
+            Wall.status = "Preparando imagen para ${frame.name}…"
+            val file = Assistant.ensureFull(ctx, item, frame)
+            if (file == null) {
+                Wall.status = "No se pudo descargar esa imagen; prueba con otra."
+            } else {
+                Wall.pending = Wall.pending + Pair(frame.id, Pending(item, file, item.cx, item.cy, 1f))
+                Wall.status = "Pendiente en ${frame.name}. Toca el cuadro para ajustar el encuadre y pulsa Enviar."
+            }
+        }
+    }
+
+    val submit: (String) -> Unit = { spoken ->
+        if (spoken.isNotBlank()) {
+            launchTask {
+                val scene = Scenes.match(ctx, spoken)
+                if (scene != null) {
+                    Wall.status = "Aplicando la escena «${scene.name}»…"
+                    val result = Assistant.send(ctx, scenePendings(config, scene)) { Wall.status = it }
+                    Wall.status = result.first
+                    reload()
+                } else {
+                    Wall.status = "Interpretando la orden…"
+                    Assistant.clearCache(ctx)
+                    val order = Assistant.interpret(ctx, spoken)
+                    val items = Assistant.gather(ctx, order) { Wall.status = it }
+                    Wall.results = items
+                    Wall.segment = 0
+                    val auto = Assistant.autoAssign(ctx, order, items) { Wall.status = it }
+                    Wall.pending = Wall.pending + auto
+                    Wall.status = if (auto.isEmpty()) {
+                        "Arrastra una imagen a un cuadro."
+                    } else {
+                        "Propuesta lista. Arrastra otra imagen si prefieres, toca un cuadro para encuadrar y pulsa Enviar."
+                    }
+                }
+            }
+        }
+    }
+
+    val sendAll: () -> Unit = {
+        launchTask {
+            val list = ArrayList<Pair<Frame, Pending>>()
+            for (f in config.frames) {
+                val p = Wall.pending[f.id]
+                if (p != null) list.add(Pair(f, p))
+            }
+            val result = Assistant.send(ctx, list) { Wall.status = it }
+            Wall.pending = Wall.pending - result.second.toSet()
+            Wall.status = result.first
+            reload()
         }
     }
 
@@ -201,215 +310,454 @@ fun AskTab(ctx: Context, scope: CoroutineScope, reload: () -> Unit) {
         if (result.resultCode == Activity.RESULT_OK) {
             val heard = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
             if (!heard.isNullOrBlank()) {
-                text = heard
-                proposals = emptyList()
-                prepare(heard, null, 0)
+                Wall.text = heard
+                submit(heard)
             }
         }
     }
 
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        OutlinedTextField(
-            text, { text = it },
-            label = { Text("¿Qué pongo en los cuadros?") },
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(enabled = !busy, onClick = {
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-ES")
-                intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "¿Qué pongo en los cuadros?")
-                try {
-                    speech.launch(intent)
-                } catch (e: Exception) {
-                    status = "Este móvil no tiene reconocimiento de voz disponible"
-                }
-            }) { Text("Hablar") }
-            OutlinedButton(enabled = !busy && text.isNotBlank(), onClick = {
-                proposals = emptyList()
-                prepare(text, null, 0)
-            }) { Text("Buscar o crear") }
-        }
-        if (status.isNotBlank()) Text(status)
-
-        for (p in proposals) {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(p.frame.name, style = MaterialTheme.typography.titleMedium)
-                    val bitmap = remember(p.file.path) { Renderer.preview(p.file, 900) }
-                    if (bitmap != null) {
-                        Image(
-                            bitmap = bitmap.asImageBitmap(),
-                            contentDescription = null,
-                            modifier = Modifier.fillMaxWidth().height(320.dp),
-                        )
-                    }
-                    Text(p.label, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
-
-        if (proposals.isNotEmpty()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(enabled = !busy, onClick = {
-                    val toSend = proposals
-                    busy = true
-                    scope.launch {
-                        status = try {
-                            Assistant.send(ctx, toSend) { status = it }
+    Box(Modifier.fillMaxSize()) {
+        Scaffold(
+            bottomBar = {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    TextButton(enabled = !Wall.busy, onClick = {
+                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-ES")
+                        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "¿Qué pongo en los cuadros?")
+                        try {
+                            speech.launch(intent)
                         } catch (e: Exception) {
-                            "Error: ${e.message}"
+                            Wall.status = "Este móvil no tiene reconocimiento de voz disponible"
                         }
-                        reload()
-                        busy = false
+                    }) { Text("🎤", fontSize = 22.sp) }
+                    OutlinedTextField(
+                        Wall.text, { Wall.text = it },
+                        placeholder = { Text("¿Qué pongo en los cuadros?") },
+                        modifier = Modifier.weight(1f),
+                        maxLines = 3,
+                    )
+                    Button(enabled = !Wall.busy && Wall.text.isNotBlank(), onClick = { submit(Wall.text) }) {
+                        Text("➤")
                     }
-                }) { Text("Enviar") }
-                OutlinedButton(enabled = !busy, onClick = { prepare(text, order, cursor) }) { Text("Otras") }
-                TextButton(enabled = !busy, onClick = {
-                    proposals = emptyList()
-                    order = null
-                    status = ""
-                }) { Text("Descartar") }
+                }
+            },
+        ) { pad ->
+            Column(Modifier.padding(pad).fillMaxSize()) {
+                val pendingUpdate = update
+                if (pendingUpdate != null) {
+                    Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            updateStatus.ifBlank { "Hay una versión nueva (compilación ${pendingUpdate.build})" },
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        TextButton(onClick = {
+                            updateStatus = "Descargando…"
+                            scope.launch { updateStatus = SelfUpdate.install(ctx, pendingUpdate) }
+                        }) { Text("Actualizar") }
+                    }
+                }
+
+                // La pared: cada cuadro con lo que muestra o lo que tiene pendiente.
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    val tallest = max(1, config.frames.maxOfOrNull { it.targetHeight } ?: 1)
+                    for (frame in config.frames) {
+                        val relative = frame.targetHeight / tallest.toFloat()
+                        val tileHeight = (170f * relative).coerceAtLeast(84f).dp
+                        val hovered = dragItem != null && frameBounds[frame.id]?.contains(dragPos) == true
+                        FrameTile(
+                            ctx = ctx,
+                            frame = frame,
+                            tileHeight = tileHeight,
+                            pending = Wall.pending[frame.id],
+                            highlighted = hovered,
+                            tick = Wall.tick,
+                            onBounds = { frameBounds[frame.id] = it },
+                            onTap = {
+                                if (Wall.pending[frame.id] != null) {
+                                    adjustFrameId = frame.id
+                                } else {
+                                    launchTask {
+                                        Wall.status = "Comprobando ${frame.name}…"
+                                        Wall.status = Pusher.probe(ctx, frame)
+                                        reload()
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    TextButton(onClick = onSettings) { Text("⚙", fontSize = 24.sp) }
+                }
+                if (config.frames.isEmpty()) {
+                    Text(
+                        "Todavía no hay cuadros. Entra en ⚙ → Cuadros → Detectar cuadros.",
+                        Modifier.padding(horizontal = 16.dp),
+                    )
+                }
+
+                if (Wall.pending.isNotEmpty()) {
+                    Row(
+                        Modifier.padding(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(enabled = !Wall.busy, onClick = sendAll) { Text("Enviar (${Wall.pending.size})") }
+                        TextButton(onClick = { askSceneName = true }) { Text("Guardar escena") }
+                        TextButton(enabled = !Wall.busy, onClick = { Wall.pending = emptyMap() }) { Text("Limpiar") }
+                    }
+                }
+                if (Wall.status.isNotBlank()) {
+                    Text(
+                        Wall.status,
+                        Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+
+                // La bandeja: de aquí se arrastra a los cuadros.
+                Row(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val names = listOf("Resultados", "Biblioteca", "Escenas")
+                    names.forEachIndexed { i, name ->
+                        if (Wall.segment == i) {
+                            Button(onClick = {}) { Text(name) }
+                        } else {
+                            TextButton(onClick = {
+                                Wall.segment = i
+                                if (i == 1) gallery = Gallery.list(ctx)
+                                if (i == 2) scenes = Scenes.list(ctx)
+                            }) { Text(name) }
+                        }
+                    }
+                }
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    val onDragStart: (TrayItem, Offset) -> Unit = { item, pos ->
+                        dragItem = item
+                        dragPos = pos
+                    }
+                    val onDrag: (Offset) -> Unit = { delta -> dragPos = dragPos + delta }
+                    val onDragEnd: () -> Unit = {
+                        val item = dragItem
+                        val hit = config.frames.firstOrNull { frameBounds[it.id]?.contains(dragPos) == true }
+                        dragItem = null
+                        if (item != null && hit != null) assign(item, hit)
+                    }
+                    val onOpen: (TrayItem) -> Unit = { openItem = it }
+                    when (Wall.segment) {
+                        0 -> TrayGrid(
+                            Wall.results,
+                            "Pide algo abajo, por voz o escrito: «un póster de Star Wars en el cuadro izquierda», «genera un bosque nevado para cada cuadro».",
+                            onOpen, onDragStart, onDrag, onDragEnd,
+                        )
+                        1 -> TrayGrid(
+                            gallery.take(60).map { g ->
+                                TrayItem(id = g.file.path, thumb = g.file, full = g.file, candidate = null, label = g.label)
+                            },
+                            "Aquí quedan las imágenes generadas y las que envíes a un cuadro.",
+                            onOpen, onDragStart, onDrag, onDragEnd,
+                        )
+                        else -> SceneList(
+                            scenes = scenes,
+                            onLoad = { scene ->
+                                val loaded = scenePendings(config, scene)
+                                Wall.pending = Wall.pending + loaded.map { Pair(it.first.id, it.second) }
+                                Wall.status = "Escena «${scene.name}» cargada en la pared. Pulsa Enviar."
+                            },
+                            onDelete = { scene ->
+                                Scenes.delete(ctx, scene.id)
+                                scenes = Scenes.list(ctx)
+                            },
+                        )
+                    }
+                }
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    sceneName, { sceneName = it },
-                    label = { Text("Guardar como escena") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f),
+        }
+
+        // Imagen que sigue al dedo mientras se arrastra.
+        val dragged = dragItem
+        if (dragged != null) {
+            val source = dragged.thumb ?: dragged.full
+            val ghost = remember(dragged.id) {
+                if (source != null) Renderer.preview(source, 300)?.asImageBitmap() else null
+            }
+            if (ghost != null) {
+                Image(
+                    bitmap = ghost,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .offset {
+                            IntOffset(
+                                (dragPos.x - 45.dp.toPx()).roundToInt(),
+                                (dragPos.y - 64.dp.toPx()).roundToInt(),
+                            )
+                        }
+                        .size(90.dp, 128.dp)
+                        .alpha(0.85f),
                 )
-                TextButton(enabled = sceneName.isNotBlank(), onClick = {
-                    val saved = Scenes.save(ctx, sceneName.trim(), proposals.map { Pair(it.frame, it.file) })
-                    status = "Escena «${saved.name}» guardada"
-                    sceneName = ""
-                }) { Text("Guardar") }
             }
+        }
+    }
+
+    // ---- Diálogos
+
+    val opened = openItem
+    if (opened != null) {
+        val openedFile = opened.full
+        ItemDialog(
+            item = opened,
+            frames = config.frames,
+            canDelete = openedFile != null && Gallery.contains(ctx, openedFile),
+            onAssign = { frame ->
+                openItem = null
+                assign(opened, frame)
+            },
+            onDelete = {
+                if (openedFile != null) Gallery.delete(ctx, openedFile)
+                gallery = Gallery.list(ctx)
+                openItem = null
+            },
+            onClose = { openItem = null },
+        )
+    }
+
+    val adjustId = adjustFrameId
+    val adjustFrame = config.frames.firstOrNull { it.id == adjustId }
+    val adjustPending = if (adjustId != null) Wall.pending[adjustId] else null
+    if (adjustFrame != null && adjustPending != null) {
+        AdjustDialog(
+            frame = adjustFrame,
+            pending = adjustPending,
+            onChange = { changed -> Wall.pending = Wall.pending + Pair(adjustFrame.id, changed) },
+            onRemove = { Wall.pending = Wall.pending - adjustFrame.id },
+            onClose = { adjustFrameId = null },
+        )
+    }
+
+    if (askSceneName) {
+        var name by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { askSceneName = false },
+            title = { Text("Guardar escena") },
+            text = {
+                OutlinedTextField(name, { name = it }, label = { Text("Nombre (p. ej. Navidad)") }, singleLine = true)
+            },
+            confirmButton = {
+                TextButton(enabled = name.isNotBlank(), onClick = {
+                    val entries = Wall.pending.map { SceneEntry(it.key, it.value.file, it.value.cx, it.value.cy, it.value.zoom) }
+                    Scenes.save(ctx, name.trim(), entries)
+                    scenes = Scenes.list(ctx)
+                    Wall.status = "Escena «${name.trim()}» guardada."
+                    askSceneName = false
+                }) { Text("Guardar") }
+            },
+            dismissButton = { TextButton(onClick = { askSceneName = false }) { Text("Cancelar") } },
+        )
+    }
+}
+
+// ---------------------------------------------------------------- Piezas
+
+/** Dibuja la parte de la imagen que se verá en el cuadro con el encuadre dado. */
+@Composable
+fun CropCanvas(bitmap: ImageBitmap, cx: Float, cy: Float, zoom: Float, modifier: Modifier) {
+    Canvas(modifier) {
+        if (size.width > 1f && size.height > 1f) {
+            val r = Renderer.cropRect(bitmap.width, bitmap.height, size.width / size.height, cx, cy, zoom)
+            val left = r.left.roundToInt().coerceIn(0, bitmap.width - 1)
+            val top = r.top.roundToInt().coerceIn(0, bitmap.height - 1)
+            val w = min(max(1, r.width().roundToInt()), bitmap.width - left)
+            val h = min(max(1, r.height().roundToInt()), bitmap.height - top)
+            drawImage(
+                image = bitmap,
+                srcOffset = IntOffset(left, top),
+                srcSize = IntSize(w, h),
+                dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+            )
         }
     }
 }
 
-// ---------------------------------------------------------------- Biblioteca
+@Composable
+fun FrameTile(
+    ctx: Context,
+    frame: Frame,
+    tileHeight: Dp,
+    pending: Pending?,
+    highlighted: Boolean,
+    tick: Int,
+    onBounds: (Rect) -> Unit,
+    onTap: () -> Unit,
+) {
+    val aspect = frame.targetWidth / frame.targetHeight.toFloat()
+    val borderColor = when {
+        highlighted -> MaterialTheme.colorScheme.primary
+        pending != null -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.outline
+    }
+    val borderWidth = if (highlighted) 4.dp else if (pending != null) 3.dp else 1.dp
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(
+            Modifier
+                .height(tileHeight)
+                .aspectRatio(aspect, matchHeightConstraintsFirst = true)
+                .background(Color.White)
+                .border(borderWidth, borderColor)
+                .onGloballyPositioned { onBounds(it.boundsInRoot()) }
+                .clickable { onTap() },
+        ) {
+            if (pending != null) {
+                val bitmap = remember(pending.file.path) { Renderer.preview(pending.file, 700)?.asImageBitmap() }
+                if (bitmap != null) CropCanvas(bitmap, pending.cx, pending.cy, pending.zoom, Modifier.fillMaxSize())
+            } else {
+                val thumb = Pusher.thumbFile(ctx, frame.id)
+                val bitmap = remember(frame.id, thumb.lastModified(), tick) {
+                    if (thumb.exists()) Renderer.preview(thumb, 500)?.asImageBitmap() else null
+                }
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+        Text(frame.name.ifBlank { "Cuadro" }, style = MaterialTheme.typography.labelMedium)
+        val noBle = frame.bleMac.isBlank()
+        val sub = when {
+            pending != null -> "pendiente"
+            noBle -> "sin Bluetooth"
+            frame.battery >= 0 -> "${frame.battery}%"
+            else -> ""
+        }
+        if (sub.isNotBlank()) {
+            Text(
+                sub,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (noBle && pending == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
 
 @Composable
-fun LibraryTab(ctx: Context, scope: CoroutineScope, config: Config, reload: () -> Unit) {
-    var items by remember { mutableStateOf(Gallery.list(ctx)) }
-    var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("") }
-
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text(
-            "Aquí quedan guardadas las imágenes generadas y las que envías a un cuadro. Reenviarlas no cuesta nada.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        if (status.isNotBlank()) Text(status)
-        if (items.isEmpty()) Text("La biblioteca está vacía.")
-        for (item in items.take(30)) {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val bitmap = remember(item.file.path) { Renderer.preview(item.file, 500) }
-                    if (bitmap != null) {
-                        Image(
-                            bitmap = bitmap.asImageBitmap(),
-                            contentDescription = null,
-                            modifier = Modifier.fillMaxWidth().height(240.dp),
-                        )
-                    }
-                    if (item.label.isNotBlank()) Text(item.label, style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (frame in config.frames) {
-                            OutlinedButton(enabled = !busy, onClick = {
-                                busy = true
-                                scope.launch {
-                                    status = try {
-                                        Assistant.send(ctx, listOf(Proposal(frame, item.file, item.label))) { status = it }
-                                    } catch (e: Exception) {
-                                        "Error: ${e.message}"
-                                    }
-                                    reload()
-                                    busy = false
-                                }
-                            }) { Text("A ${frame.name.ifBlank { "cuadro" }}") }
-                        }
-                        TextButton(enabled = !busy, onClick = {
-                            Gallery.delete(ctx, item.file)
-                            items = Gallery.list(ctx)
-                        }) { Text("Borrar") }
-                    }
+fun TrayGrid(
+    list: List<TrayItem>,
+    emptyText: String,
+    onTap: (TrayItem) -> Unit,
+    onDragStart: (TrayItem, Offset) -> Unit,
+    onDrag: (Offset) -> Unit,
+    onDragEnd: () -> Unit,
+) {
+    if (list.isEmpty()) {
+        Text(emptyText, Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium)
+    } else {
+        Column {
+            Text(
+                "Mantén pulsada una imagen y arrástrala a un cuadro, o tócala para verla.",
+                Modifier.padding(horizontal = 16.dp),
+                style = MaterialTheme.typography.labelSmall,
+            )
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                contentPadding = PaddingValues(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(list, key = { it.id }) { item ->
+                    TrayThumb(item, onTap, onDragStart, onDrag, onDragEnd)
                 }
             }
         }
     }
 }
 
-// ---------------------------------------------------------------- Escenas
-
-/** Convierte una escena guardada en envíos, emparejando cada imagen con su cuadro actual. */
-fun sceneProposals(ctx: Context, scene: Scene): List<Proposal> {
-    val frames = Store.load(ctx).frames.associateBy { it.id }
-    val out = ArrayList<Proposal>()
-    for (item in Scenes.files(ctx, scene)) {
-        val frame = frames[item.first]
-        if (frame != null) out.add(Proposal(frame, item.second, scene.name))
+@Composable
+fun TrayThumb(
+    item: TrayItem,
+    onTap: (TrayItem) -> Unit,
+    onDragStart: (TrayItem, Offset) -> Unit,
+    onDrag: (Offset) -> Unit,
+    onDragEnd: () -> Unit,
+) {
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    val source = item.thumb ?: item.full
+    val bitmap = remember(item.id) { if (source != null) Renderer.preview(source, 360)?.asImageBitmap() else null }
+    Box(
+        Modifier
+            .aspectRatio(0.706f)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .onGloballyPositioned { origin = it.positionInRoot() }
+            .pointerInput(item.id) {
+                detectDragGesturesAfterLongPress(
+                    onDragStart = { offset -> onDragStart(item, origin + offset) },
+                    onDrag = { change, amount ->
+                        change.consume()
+                        onDrag(amount)
+                    },
+                    onDragEnd = { onDragEnd() },
+                    onDragCancel = { onDragEnd() },
+                )
+            }
+            .clickable { onTap(item) },
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().alpha(if (item.ok) 1f else 0.45f),
+            )
+        }
     }
-    return out
 }
 
 @Composable
-fun ScenesTab(ctx: Context, scope: CoroutineScope, reload: () -> Unit) {
-    var scenes by remember { mutableStateOf(Scenes.list(ctx)) }
-    var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("") }
-
+fun SceneList(scenes: List<Scene>, onLoad: (Scene) -> Unit, onDelete: (Scene) -> Unit) {
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            "Las escenas se guardan desde «Pedir», tras buscar o generar. También por voz: «pon la escena Navidad».",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        if (status.isNotBlank()) Text(status)
-        if (scenes.isEmpty()) Text("Todavía no hay escenas guardadas.")
+        if (scenes.isEmpty()) {
+            Text("Prepara la pared a tu gusto y pulsa «Guardar escena». Luego la recuperas aquí o por voz: «pon la escena Navidad».")
+        }
         for (scene in scenes) {
             Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(scene.name, style = MaterialTheme.typography.titleMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (item in Scenes.files(ctx, scene)) {
-                            val bitmap = remember(item.second.path) { Renderer.preview(item.second, 300) }
-                            if (bitmap != null) {
-                                Image(
-                                    bitmap = bitmap.asImageBitmap(),
-                                    contentDescription = null,
-                                    modifier = Modifier.height(140.dp),
-                                )
-                            }
+                Row(
+                    Modifier.padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    for (entry in scene.entries.take(4)) {
+                        val bitmap = remember(entry.file.path) { Renderer.preview(entry.file, 200)?.asImageBitmap() }
+                        if (bitmap != null) {
+                            Image(
+                                bitmap = bitmap,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.width(44.dp).height(62.dp),
+                            )
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(enabled = !busy, onClick = {
-                            busy = true
-                            scope.launch {
-                                status = try {
-                                    Assistant.send(ctx, sceneProposals(ctx, scene)) { status = it }
-                                } catch (e: Exception) {
-                                    "Error: ${e.message}"
-                                }
-                                reload()
-                                busy = false
-                            }
-                        }) { Text("Aplicar") }
-                        TextButton(enabled = !busy, onClick = {
-                            Scenes.delete(ctx, scene.id)
-                            scenes = Scenes.list(ctx)
-                        }) { Text("Borrar") }
+                    Column(Modifier.weight(1f)) {
+                        Text(scene.name, style = MaterialTheme.typography.titleSmall)
+                        Row {
+                            TextButton(onClick = { onLoad(scene) }) { Text("Cargar") }
+                            TextButton(onClick = { onDelete(scene) }) { Text("Borrar") }
+                        }
                     }
                 }
             }
@@ -417,284 +765,112 @@ fun ScenesTab(ctx: Context, scope: CoroutineScope, reload: () -> Unit) {
     }
 }
 
-// ---------------------------------------------------------------- Cuadros
-
 @Composable
-fun FramesTab(ctx: Context, config: Config, change: ((Config) -> Config) -> Unit, reload: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var editing by remember { mutableStateOf<Frame?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("") }
-
-    val runTask: (suspend () -> String) -> Unit = { task ->
-        if (!busy) {
-            busy = true
-            scope.launch {
-                status = try {
-                    task()
-                } catch (e: Exception) {
-                    "Error: ${e.message}"
-                }
-                reload()
-                busy = false
-            }
-        }
-    }
-
-    val permissions = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions(),
-    ) { result ->
-        if (result.values.all { it }) {
-            runTask { Discovery.run(ctx) { status = it } }
-        } else {
-            status = "Sin permiso de Bluetooth solo se detectan cuadros despiertos"
-            runTask { Discovery.run(ctx) { status = it } }
-        }
-    }
-
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(enabled = !busy, onClick = {
-                val list = if (Build.VERSION.SDK_INT >= 31) {
-                    arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-                } else {
-                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-                }
-                permissions.launch(list)
-            }) { Text("Detectar cuadros") }
-            OutlinedButton(onClick = {
-                editing = Frame(id = UUID.randomUUID().toString(), name = "", ip = "")
-            }) { Text("Añadir a mano") }
-        }
-        if (status.isNotBlank()) Text(status)
-        Text(
-            "Ponles nombres como «Izquierda» y «Derecha»: son los que se usan al pedir por voz.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-
-        for (frame in config.frames) {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(frame.name.ifBlank { "(sin nombre)" }, style = MaterialTheme.typography.titleMedium)
-                    val thumb = Pusher.thumbFile(ctx, frame.id)
-                    val bitmap = remember(frame.id, thumb.lastModified()) {
-                        if (thumb.exists()) Renderer.preview(thumb, 500) else null
-                    }
-                    if (bitmap != null) {
-                        Image(
-                            bitmap = bitmap.asImageBitmap(),
-                            contentDescription = null,
-                            modifier = Modifier.fillMaxWidth().height(240.dp),
-                        )
-                    }
-                    Text("IP ${frame.ip} · BLE ${frame.bleMac.ifBlank { "—" }}")
-                    val battery = if (frame.battery >= 0) "${frame.battery}%" else "—"
-                    val origin = if (frame.width > 0) "leído del cuadro" else "por defecto"
-                    Text("${frame.targetWidth}x${frame.targetHeight} ($origin) · batería $battery")
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(enabled = !busy, onClick = { runTask { Pusher.probe(ctx, frame) } }) {
-                            Text("Probar")
-                        }
-                        TextButton(onClick = { editing = frame }) { Text("Editar") }
-                        TextButton(onClick = {
-                            change { c -> c.copy(frames = c.frames.filter { it.id != frame.id }) }
-                        }) { Text("Quitar") }
-                    }
-                }
-            }
-        }
-    }
-
-    val current = editing
-    if (current != null) {
-        FrameDialog(
-            ctx = ctx,
-            initial = current,
-            onDismiss = { editing = null },
-            onSave = { saved ->
-                change { c ->
-                    val exists = c.frames.any { it.id == saved.id }
-                    val frames = if (exists) c.frames.map { if (it.id == saved.id) saved else it } else c.frames + saved
-                    c.copy(frames = frames)
-                }
-                editing = null
-            },
-        )
-    }
-}
-
-@Composable
-fun FrameDialog(ctx: Context, initial: Frame, onDismiss: () -> Unit, onSave: (Frame) -> Unit) {
-    val scope = rememberCoroutineScope()
-    var name by remember { mutableStateOf(initial.name) }
-    var ip by remember { mutableStateOf(initial.ip) }
-    var mac by remember { mutableStateOf(initial.bleMac) }
-    var scanning by remember { mutableStateOf(false) }
-    var found by remember { mutableStateOf(listOf<BleDevice>()) }
-    var scanNote by remember { mutableStateOf("") }
-
+fun ItemDialog(
+    item: TrayItem,
+    frames: List<Frame>,
+    canDelete: Boolean,
+    onAssign: (Frame) -> Unit,
+    onDelete: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val source = item.thumb ?: item.full
+    val bitmap = remember(item.id) { if (source != null) Renderer.preview(source, 900)?.asImageBitmap() else null }
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Cuadro") },
+        onDismissRequest = onClose,
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OutlinedTextField(name, { name = it }, label = { Text("Nombre (p. ej. Izquierda)") }, singleLine = true)
-                OutlinedTextField(ip, { ip = it }, label = { Text("IP") }, singleLine = true)
-                OutlinedTextField(mac, { mac = it }, label = { Text("MAC Bluetooth") }, singleLine = true)
-                TextButton(enabled = !scanning, onClick = {
-                    scanning = true
-                    scanNote = "Buscando…"
-                    scope.launch {
-                        found = BleWaker.scan(ctx)
-                        scanNote = if (found.isEmpty()) {
-                            "Nada encontrado: ${BleWaker.lastDetail}"
-                        } else {
-                            "Los marcados con ★ parecen cuadros. Acerca el móvil al cuadro: el de señal más alta suele ser el suyo."
-                        }
-                        scanning = false
-                    }
-                }) { Text("Buscar por Bluetooth") }
-                if (scanNote.isNotBlank()) Text(scanNote)
-                for (device in found.take(20)) {
-                    TextButton(onClick = { mac = device.mac }) {
-                        val star = if (device.isFrame) "★ " else ""
-                        Text("$star${device.name.ifBlank { "(sin nombre)" }} · ${device.mac} · ${device.rssi} dBm")
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxWidth().height(300.dp),
+                    )
+                }
+                if (item.label.isNotBlank()) Text(item.label, style = MaterialTheme.typography.bodySmall)
+                for (frame in frames) {
+                    OutlinedButton(onClick = { onAssign(frame) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Poner en ${frame.name.ifBlank { "cuadro" }}")
                     }
                 }
             }
         },
-        confirmButton = {
-            TextButton(
-                enabled = ip.isNotBlank(),
-                onClick = {
-                    onSave(initial.copy(name = name.trim(), ip = ip.trim(), bleMac = mac.trim().uppercase()))
-                },
-            ) { Text("Guardar") }
+        confirmButton = { TextButton(onClick = onClose) { Text("Cerrar") } },
+        dismissButton = {
+            if (canDelete) TextButton(onClick = onDelete) { Text("Borrar de la biblioteca") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } },
     )
 }
 
-// ---------------------------------------------------------------- Ajustes
-
 @Composable
-fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
-    var gemini by remember { mutableStateOf(config.geminiKey) }
-    val scope = rememberCoroutineScope()
-    var brave by remember { mutableStateOf(config.braveKey) }
-    var serper by remember { mutableStateOf(config.serperKey) }
-    var checking by remember { mutableStateOf(false) }
-    var textModel by remember { mutableStateOf(config.textModel) }
-    var imageModel by remember { mutableStateOf(config.imageModel) }
-    var note by remember { mutableStateOf("") }
-
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        OutlinedTextField(
-            gemini, { gemini = it },
-            label = { Text("Clave de Gemini API (interpretar y generar)") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            serper, { serper = it },
-            label = { Text("Clave de Serper (buscar imágenes; prueba gratis)") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            brave, { brave = it },
-            label = { Text("Clave de Brave Search (alternativa, opcional)") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            textModel, { textModel = it },
-            label = { Text("Modelo de texto") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            imageModel, { imageModel = it },
-            label = { Text("Modelo de imagen") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-        )
-        Button(onClick = {
-            change {
-                it.copy(
-                    geminiKey = gemini.trim(),
-                    braveKey = brave.trim(),
-                    serperKey = serper.trim(),
-                    textModel = textModel.trim().ifBlank { Config().textModel },
-                    imageModel = imageModel.trim().ifBlank { Config().imageModel },
-                )
-            }
-            note = "Guardado"
-        }) { Text("Guardar") }
-        OutlinedButton(enabled = !checking && gemini.isNotBlank(), onClick = {
-            checking = true
-            note = "Comprobando la clave de Gemini…"
-            val probe = config.copy(geminiKey = gemini.trim(), textModel = textModel.trim(), imageModel = imageModel.trim())
-            scope.launch {
-                try {
-                    val check = withContext(Dispatchers.IO) { Gemini.checkModels(probe) }
-                    textModel = check.textModel
-                    imageModel = check.imageModel
-                    change {
-                        it.copy(geminiKey = gemini.trim(), textModel = check.textModel, imageModel = check.imageModel)
-                    }
-                    note = check.message
-                } catch (e: Exception) {
-                    note = "Error: ${e.message}"
-                }
-                checking = false
-            }
-        }) { Text("Comprobar clave de Gemini") }
-        val appCtx = LocalContext.current.applicationContext
-        val installed = remember { SelfUpdate.installedBuild(appCtx) }
-        OutlinedButton(onClick = {
-            note = "Buscando actualización…"
-            scope.launch {
-                val info = SelfUpdate.check(appCtx)
-                note = if (info == null) {
-                    "No hay nada más nuevo que la compilación $installed (o no se pudo consultar GitHub)."
-                } else {
-                    SelfUpdate.install(appCtx, info)
-                }
-            }
-        }) { Text("Buscar actualización (instalada: $installed)") }
-        if (note.isNotBlank()) Text(note)
-        Text(
-            "Las claves se guardan solo en este móvil, en el almacenamiento privado de la app.",
-            style = MaterialTheme.typography.bodySmall,
-        )
+fun AdjustDialog(
+    frame: Frame,
+    pending: Pending,
+    onChange: (Pending) -> Unit,
+    onRemove: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val bitmap = remember(pending.file.path) { Renderer.preview(pending.file, 1400)?.asImageBitmap() }
+    var cx by remember { mutableFloatStateOf(pending.cx) }
+    var cy by remember { mutableFloatStateOf(pending.cy) }
+    var zoom by remember { mutableFloatStateOf(pending.zoom) }
+    val aspect = frame.targetWidth / frame.targetHeight.toFloat()
+    val done: () -> Unit = {
+        onChange(pending.copy(cx = cx, cy = cy, zoom = zoom))
+        onClose()
     }
-}
 
-// ---------------------------------------------------------------- Registro
-
-@Composable
-fun LogTab(ctx: Context) {
-    var text by remember { mutableStateOf(Store.readLog(ctx)) }
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { text = Store.readLog(ctx) }) { Text("Refrescar") }
-            OutlinedButton(onClick = {
-                val clipboard = ctx.getSystemService(ClipboardManager::class.java)
-                clipboard?.setPrimaryClip(ClipData.newPlainText("Cuadros Vivos", Store.readLog(ctx)))
-            }) { Text("Copiar todo") }
+    Dialog(onDismissRequest = done, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Encuadre para ${frame.name.ifBlank { "el cuadro" }}", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Arrastra para mover y pellizca para ampliar. Lo que ves es lo que saldrá.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    if (bitmap != null) {
+                        CropCanvas(
+                            bitmap, cx, cy, zoom,
+                            Modifier
+                                .fillMaxHeight()
+                                .aspectRatio(aspect, matchHeightConstraintsFirst = true)
+                                .border(1.dp, MaterialTheme.colorScheme.outline)
+                                .pointerInput(Unit) {
+                                    detectTransformGestures { _, pan, zoomChange, _ ->
+                                        val z = (zoom * zoomChange).coerceIn(1f, 5f)
+                                        val region = Renderer.regionFraction(bitmap.width, bitmap.height, aspect, z)
+                                        val rw = region.first
+                                        val rh = region.second
+                                        val viewW = max(1, size.width).toFloat()
+                                        val viewH = max(1, size.height).toFloat()
+                                        cx = (cx - pan.x / viewW * rw).coerceIn(rw / 2f, 1f - rw / 2f)
+                                        cy = (cy - pan.y / viewH * rh).coerceIn(rh / 2f, 1f - rh / 2f)
+                                        zoom = z
+                                    }
+                                },
+                        )
+                    } else {
+                        Text("No se puede previsualizar esta imagen.")
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = {
+                        onRemove()
+                        onClose()
+                    }) { Text("Quitar") }
+                    TextButton(onClick = {
+                        cx = pending.item.cx
+                        cy = pending.item.cy
+                        zoom = 1f
+                    }) { Text("Automático") }
+                    Spacer(Modifier.weight(1f))
+                    Button(onClick = done) { Text("Listo") }
+                }
+            }
         }
-        Text(text.ifBlank { "Sin actividad todavía." }, style = MaterialTheme.typography.bodySmall)
     }
 }

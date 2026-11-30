@@ -50,6 +50,31 @@ object Discovery {
         jobs.awaitAll().filterNotNull().toMap()
     }
 
+    /** Direcciones MAC que aparezcan en cualquier campo del deviceInfo, como 12 dígitos hex. */
+    private fun macsIn(info: JSONObject): List<String> {
+        val regex = Regex("(?i)\\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\\b")
+        return regex.findAll(info.toString()).map { it.value.replace(":", "").replace("-", "").lowercase() }.toList()
+    }
+
+    /**
+     * En muchos dispositivos la MAC Bluetooth es la de la Wi-Fi con el último byte desplazado.
+     * Si el cuadro declara una MAC casi igual a la de un dispositivo BLE cercano, es el suyo.
+     */
+    private fun pairByInfo(info: JSONObject, devices: List<BleDevice>): String? {
+        val declared = macsIn(info)
+        if (declared.isEmpty()) return null
+        for (d in devices) {
+            val ble = d.mac.replace(":", "").lowercase()
+            if (ble.length != 12) continue
+            for (m in declared) {
+                if (m.substring(0, 10) != ble.substring(0, 10)) continue
+                val diff = m.substring(10).toInt(16) - ble.substring(10).toInt(16)
+                if (diff >= -3 && diff <= 3) return d.mac
+            }
+        }
+        return null
+    }
+
     suspend fun run(ctx: Context, progress: (String) -> Unit): String = withContext(Dispatchers.IO) {
         val prefix = localPrefix(ctx)
         if (prefix == null) {
@@ -84,6 +109,17 @@ object Discovery {
                     if (fresh.isNotEmpty()) break
                 }
                 if (fresh.size == 1) macByIp[fresh.first()] = mac else spareMacs.add(mac)
+            }
+
+            // Emparejamiento directo por la MAC que declara cada cuadro despierto.
+            for ((ip, info) in found) {
+                if (macByIp.containsKey(ip)) continue
+                val guess = pairByInfo(info, nearby)
+                if (guess != null) {
+                    macByIp[ip] = guess
+                    spareMacs.remove(guess)
+                    Store.log(ctx, "Emparejado $ip con BLE $guess por similitud de MAC")
+                }
             }
 
             // Si queda exactamente un cuadro sin MAC y una MAC sin cuadro, se emparejan.

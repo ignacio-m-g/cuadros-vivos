@@ -19,6 +19,9 @@ data class Order(
     val frames: List<Int>,
 )
 
+/** Veredicto del revisor sobre una candidata: si sirve como cuadro, nota y punto de interés. */
+data class Vet(val ok: Boolean, val score: Int, val cx: Float, val cy: Float)
+
 /** Resultado de comprobar la clave: modelos a usar y un texto para mostrar. */
 data class ModelCheck(val textModel: String, val imageModel: String, val message: String)
 
@@ -32,6 +35,11 @@ object Gemini {
     private val textHttp = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val visionHttp = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(60, TimeUnit.SECONDS)
         .build()
 
     private val imageHttp = OkHttpClient.Builder()
@@ -122,7 +130,7 @@ $frameList
 
 Devuelve solo un objeto JSON con estos campos:
 - "mode": "search" si piden una imagen que ya existe (póster de película, portada o arte de un juego, foto, obra conocida); "generate" si piden crear o generar una imagen nueva.
-- "query": para "search", consulta de búsqueda de imágenes corta y eficaz (nombre exacto de la obra más un término como poster, artwork o cover art). Cadena vacía para "generate".
+- "query": para "search", consulta de búsqueda de imágenes corta y eficaz: nombre exacto de la obra más un término que lleve a la ilustración limpia y en alta resolución (official poster, key art, artwork, textless poster, 4k wallpaper). No añadas palabras como box, juego de mesa o producto. Cadena vacía para "generate".
 - "prompt": para "generate", descripción detallada en inglés de la imagen, en composición vertical, incluyendo cualquier texto que deba aparecer escrito tal cual. Cadena vacía para "search".
 - "frames": lista de índices de los cuadros destino. Si no se indica ninguno, o se dice "cada cuadro" o "los cuadros", incluye todos.
 
@@ -158,6 +166,61 @@ Orden del usuario: $spoken
         val query = json.optString("query").ifBlank { spoken }
         val prompt = json.optString("prompt").ifBlank { spoken }
         return Order(mode, query, prompt, indexes)
+    }
+
+    /**
+     * Revisa las miniaturas candidatas en una sola llamada y dice cuáles son la obra limpia a
+     * pantalla completa (y no una caja, un póster fotografiado, un mockup...) y dónde está su
+     * centro de interés, para encuadrar sin cortar lo importante.
+     */
+    fun vetImages(cfg: Config, subject: String, jpegs: List<ByteArray>): List<Vet> {
+        val instructions = """
+Te paso ${jpegs.size} imágenes numeradas desde 0. Son candidatas para mostrarse a pantalla completa en un cuadro digital vertical. Tema pedido: «$subject».
+Devuelve solo un array JSON con un objeto por imagen, con estos campos:
+- "i": índice de la imagen.
+- "ok": true solo si es la obra, póster o ilustración limpia ocupando toda la imagen. false si es la foto de una caja o de un producto, un póster fotografiado en una pared o enmarcado, un mockup, un collage, una captura de pantalla, una imagen con marcas de agua grandes o algo que no corresponde al tema.
+- "score": de 0 a 10, calidad y adecuación para colgarla como cuadro.
+- "cx" y "cy": de 0 a 1, centro del contenido importante (caras, título, sujeto) que debe conservarse si hay que recortar.
+        """.trimIndent()
+
+        val reqParts = JSONArray()
+        reqParts.put(JSONObject().put("text", instructions))
+        jpegs.forEachIndexed { i, bytes ->
+            reqParts.put(JSONObject().put("text", "Imagen $i"))
+            val inline = JSONObject()
+                .put("mimeType", "image/jpeg")
+                .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
+            reqParts.put(JSONObject().put("inlineData", inline))
+        }
+        val content = JSONObject().put("role", "user").put("parts", reqParts)
+        val body = JSONObject()
+        body.put("contents", JSONArray().put(content))
+        body.put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+        val root = call(visionHttp, cfg.geminiKey, cfg.textModel, body)
+
+        val sb = StringBuilder()
+        val p = parts(root)
+        for (i in 0 until p.length()) sb.append(p.optJSONObject(i)?.optString("text") ?: "")
+        val raw = sb.toString()
+        val start = raw.indexOf('[')
+        val end = raw.lastIndexOf(']')
+        if (start < 0 || end <= start) throw IOException("El revisor no devolvió una lista")
+        val arr = JSONArray(raw.substring(start, end + 1))
+
+        val out = ArrayList<Vet>()
+        for (i in jpegs.indices) out.add(Vet(true, 5, 0.5f, 0.5f))
+        for (k in 0 until arr.length()) {
+            val o = arr.optJSONObject(k) ?: continue
+            val i = o.optInt("i", -1)
+            if (i < 0 || i >= out.size) continue
+            out[i] = Vet(
+                ok = o.optBoolean("ok", true),
+                score = o.optInt("score", 5),
+                cx = o.optDouble("cx", 0.5).toFloat().coerceIn(0f, 1f),
+                cy = o.optDouble("cy", 0.5).toFloat().coerceIn(0f, 1f),
+            )
+        }
+        return out
     }
 
     /** Intérprete de reserva, sin IA: palabras clave y nombres de cuadro. */

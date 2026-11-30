@@ -1,26 +1,40 @@
 package app.cuadrosvivos.ai
 
 import android.content.Context
+import app.cuadrosvivos.data.Config
 import app.cuadrosvivos.data.Frame
 import app.cuadrosvivos.data.Gallery
 import app.cuadrosvivos.data.Store
 import app.cuadrosvivos.engine.Renderer
 import app.cuadrosvivos.frame.Pusher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 
-/** Imagen propuesta para un cuadro, pendiente de confirmar. */
-data class Proposal(val frame: Frame, val file: File, val label: String)
+/**
+ * Imagen disponible en la bandeja. thumb: miniatura para mostrar; full: fichero completo si ya
+ * está descargado o generado; candidate: de dónde bajarlo si aún no. (cx, cy): centro de interés.
+ */
+data class TrayItem(
+    val id: String,
+    val thumb: File?,
+    val full: File?,
+    val candidate: Candidate?,
+    val label: String,
+    val cx: Float = 0.5f,
+    val cy: Float = 0.5f,
+    val ok: Boolean = true,
+)
 
-/** cursor: posición en la lista de candidatos, para pedir "otras" sin repetir. */
-data class ProposalSet(val proposals: List<Proposal>, val cursor: Int)
+/** Imagen asignada a un cuadro y pendiente de enviar, con su encuadre. */
+data class Pending(val item: TrayItem, val file: File, val cx: Float, val cy: Float, val zoom: Float)
 
-/** Flujo completo: orden hablada -> interpretación -> imágenes propuestas -> envío a los cuadros. */
+/** Flujo: orden -> interpretación -> imágenes en la bandeja -> asignación a cuadros -> envío. */
 object Assistant {
-    private var cachedQuery: String = ""
-    private var cachedCandidates: List<Candidate> = emptyList()
 
     suspend fun interpret(ctx: Context, spoken: String): Order = withContext(Dispatchers.IO) {
         val cfg = Store.load(ctx)
@@ -34,104 +48,198 @@ object Assistant {
             Store.log(ctx, "Intérprete IA falló (${e.message}); se usa el intérprete local")
             Gemini.parseLocally(cfg, spoken)
         }
-        Store.log(ctx, "Interpretación en ${(System.currentTimeMillis() - started) / 1000} s con ${cfg.textModel}")
         val what = if (order.mode == "search") "buscar «${order.query}»" else "generar"
-        Store.log(ctx, "Orden: «$spoken» → $what en ${order.frames.size} cuadro(s)")
+        val secs = (System.currentTimeMillis() - started) / 1000
+        Store.log(ctx, "Orden: «$spoken» → $what en ${order.frames.size} cuadro(s) ($secs s)")
         order
     }
 
-    suspend fun propose(
-        ctx: Context,
-        order: Order,
-        cursor: Int,
-        progress: (String) -> Unit,
-    ): ProposalSet = withContext(Dispatchers.IO) {
-        val cfg = Store.load(ctx)
-        val targets = order.frames.mapNotNull { cfg.frames.getOrNull(it) }
-        if (targets.isEmpty()) throw IOException("No hay cuadros destino")
+    private fun targets(cfg: Config, order: Order): List<Frame> {
+        return order.frames.mapNotNull { cfg.frames.getOrNull(it) }
+    }
 
-        if (order.mode == "generate") {
-            val out = ArrayList<Proposal>()
-            // Sin clave de Gemini, o si su cuota de imagen está agotada o no existe, se usa el generador gratuito.
-            var useFree = cfg.geminiKey.isBlank()
-            for (frame in targets) {
-                var bytes: ByteArray? = null
-                if (!useFree) {
-                    progress("Generando imagen para ${frame.name} con ${cfg.imageModel}… (hasta 2 min)")
-                    try {
-                        bytes = Gemini.generateImage(cfg, order.prompt)
-                    } catch (e: ApiException) {
-                        if (e.code == 429 || e.code == 403 || e.code == 404) {
-                            Store.log(ctx, "Gemini imagen no disponible (${e.code}); se usa el generador gratuito")
-                            useFree = true
-                        } else {
-                            throw e
-                        }
+    /** Busca (y revisa con IA) o genera, y devuelve las imágenes para la bandeja, la mejor primero. */
+    suspend fun gather(ctx: Context, order: Order, progress: (String) -> Unit): List<TrayItem> =
+        withContext(Dispatchers.IO) {
+            val cfg = Store.load(ctx)
+            val frames = targets(cfg, order)
+            if (frames.isEmpty()) throw IOException("No hay cuadros destino")
+            if (order.mode == "generate") generate(ctx, cfg, order, frames, progress) else search(ctx, cfg, order, frames[0], progress)
+        }
+
+    private fun generate(
+        ctx: Context,
+        cfg: Config,
+        order: Order,
+        frames: List<Frame>,
+        progress: (String) -> Unit,
+    ): List<TrayItem> {
+        val out = ArrayList<TrayItem>()
+        // Sin clave de Gemini, o si su cuota de imagen está agotada o no existe, se usa el generador gratuito.
+        var useFree = cfg.geminiKey.isBlank()
+        for (frame in frames) {
+            var bytes: ByteArray? = null
+            if (!useFree) {
+                progress("Generando imagen ${out.size + 1} de ${frames.size} con ${cfg.imageModel}… (hasta 2 min)")
+                try {
+                    bytes = Gemini.generateImage(cfg, order.prompt)
+                } catch (e: ApiException) {
+                    if (e.code == 429 || e.code == 403 || e.code == 404) {
+                        Store.log(ctx, "Gemini imagen no disponible (${e.code}); se usa el generador gratuito")
+                        useFree = true
+                    } else {
+                        throw e
                     }
                 }
-                var label = "Generada con IA (${cfg.imageModel})"
-                if (bytes == null) {
-                    progress("Generando imagen para ${frame.name} con el generador gratuito… (hasta 2 min)")
-                    // Mitad de la resolución nativa, misma proporción 12:17.
-                    bytes = Pollinations.generate(order.prompt, frame.targetWidth / 2, frame.targetHeight / 2)
-                    label = "Generada con IA (gratuito, calidad de prueba)"
-                }
-                // Las generadas se guardan siempre en la biblioteca: cuestan dinero y se pueden reutilizar.
-                val file = Gallery.addBytes(ctx, bytes, order.prompt.take(160))
-                if (Renderer.bounds(file) == null) {
-                    Gallery.delete(ctx, file)
-                    throw IOException("La imagen generada no es válida")
-                }
-                out.add(Proposal(frame, file, label))
             }
-            ProposalSet(out, cursor)
-        } else {
-            if (cfg.serperKey.isBlank() && cfg.braveKey.isBlank()) {
-                throw IOException("Falta la clave de un buscador en Ajustes (Serper tiene prueba gratuita)")
+            var label = "IA · ${order.prompt.take(120)}"
+            if (bytes == null) {
+                progress("Generando imagen ${out.size + 1} de ${frames.size} con el generador gratuito… (hasta 2 min)")
+                bytes = Pollinations.generate(order.prompt, frame.targetWidth / 2, frame.targetHeight / 2)
+                label = "IA gratuita · ${order.prompt.take(110)}"
             }
-            if (cachedQuery != order.query || cachedCandidates.isEmpty()) {
-                progress("Buscando «${order.query}»…")
-                cachedCandidates = if (cfg.serperKey.isNotBlank()) {
-                    ImageSearch.searchSerper(cfg.serperKey, order.query)
-                } else {
-                    ImageSearch.searchBrave(cfg.braveKey, order.query)
-                }
-                cachedQuery = order.query
-                Store.log(ctx, "Búsqueda «${order.query}»: ${cachedCandidates.size} resultados")
+            // Las generadas se guardan siempre en la biblioteca: cuestan dinero y se pueden reutilizar.
+            val file = Gallery.addBytes(ctx, bytes, label)
+            if (Renderer.bounds(file) == null) {
+                Gallery.delete(ctx, file)
+                throw IOException("La imagen generada no es válida")
             }
-            val first = targets[0]
-            val ranked = ImageSearch.rank(cachedCandidates, first.targetWidth, first.targetHeight)
-            if (ranked.isEmpty()) throw IOException("Sin resultados con resolución suficiente")
+            out.add(TrayItem(id = file.path, thumb = file, full = file, candidate = null, label = label))
+        }
+        return out
+    }
 
-            val out = ArrayList<Proposal>()
-            var index = cursor
-            for (frame in targets) {
-                var file: File? = null
-                var chosen: Candidate? = null
-                // Una imagen distinta por cuadro: se avanza hasta que una descarga funcione.
-                while (file == null && index < ranked.size) {
-                    val candidate = ranked[index]
-                    index++
-                    progress("Descargando opción $index de ${ranked.size} para ${frame.name}…")
-                    file = ImageSearch.download(ctx, candidate, frame.targetWidth, frame.targetHeight)
-                    if (file != null) chosen = candidate
-                }
-                if (file == null || chosen == null) break
-                val size = Renderer.bounds(file)
-                val dims = if (size != null) "${size.first}x${size.second}" else "${chosen.width}x${chosen.height}"
-                out.add(Proposal(frame, file, "$dims · ${chosen.title.take(60)}"))
+    private suspend fun search(
+        ctx: Context,
+        cfg: Config,
+        order: Order,
+        first: Frame,
+        progress: (String) -> Unit,
+    ): List<TrayItem> {
+        if (cfg.serperKey.isBlank() && cfg.braveKey.isBlank()) {
+            throw IOException("Falta la clave de un buscador en Ajustes (Serper tiene prueba gratuita)")
+        }
+        progress("Buscando «${order.query}»…")
+        val tall = first.targetHeight >= first.targetWidth
+        var found: List<Candidate>
+        if (cfg.serperKey.isNotBlank()) {
+            // Primero solo imágenes grandes y de la orientación del cuadro; si hay pocas, se amplía.
+            found = try {
+                ImageSearch.searchSerper(cfg.serperKey, order.query, true, tall)
+            } catch (e: Exception) {
+                emptyList()
             }
-            if (out.isEmpty()) throw IOException("No quedan más imágenes descargables")
-            ProposalSet(out, index)
+            if (ImageSearch.rank(found, first.targetWidth, first.targetHeight).size < 8) {
+                found = found + ImageSearch.searchSerper(cfg.serperKey, order.query, false, tall)
+            }
+        } else {
+            found = ImageSearch.searchBrave(cfg.braveKey, order.query)
+        }
+        val ranked = ImageSearch.rank(found, first.targetWidth, first.targetHeight).take(12)
+        Store.log(ctx, "Búsqueda «${order.query}»: ${found.size} resultados, ${ranked.size} con resolución suficiente")
+        if (ranked.isEmpty()) throw IOException("Sin resultados con resolución suficiente")
+
+        progress("Descargando miniaturas…")
+        val thumbs = coroutineScope {
+            ranked.map { c -> async(Dispatchers.IO) { ImageSearch.downloadThumb(ctx, c) } }.awaitAll()
+        }
+        val usable = ArrayList<Pair<Candidate, File>>()
+        ranked.forEachIndexed { i, c ->
+            val t = thumbs[i]
+            if (t != null) usable.add(Pair(c, t))
+        }
+        if (usable.isEmpty()) throw IOException("No se pudieron descargar las miniaturas de los resultados")
+
+        // Revisión con IA: descarta cajas, pósters fotografiados, mockups... y da el centro de interés.
+        var vets: List<Vet>? = null
+        if (cfg.geminiKey.isNotBlank()) {
+            progress("Revisando ${usable.size} candidatas con IA…")
+            try {
+                val jpegs = usable.map { Renderer.smallJpeg(it.second, 512) ?: ByteArray(0) }
+                if (jpegs.all { it.isNotEmpty() }) vets = Gemini.vetImages(cfg, order.query, jpegs)
+            } catch (e: Exception) {
+                Store.log(ctx, "Revisión con IA falló (${e.message}); se usan los resultados sin revisar")
+            }
+        }
+
+        val scored = usable.mapIndexed { i, pair ->
+            val vet = vets?.getOrNull(i) ?: Vet(true, 5, 0.5f, 0.5f)
+            val c = pair.first
+            val mark = if (vet.ok) "" else "dudosa · "
+            val item = TrayItem(
+                id = c.url,
+                thumb = pair.second,
+                full = null,
+                candidate = c,
+                label = "$mark${c.width}x${c.height} · ${c.title.take(60)}",
+                cx = vet.cx,
+                cy = vet.cy,
+                ok = vet.ok,
+            )
+            Triple(item, vet.score, i)
+        }
+        val good = scored.count { it.first.ok }
+        if (vets != null) Store.log(ctx, "Revisión con IA: $good de ${scored.size} válidas")
+        // Válidas primero; dentro de cada grupo, mejor nota y después mejor resolución/proporción.
+        return scored.sortedWith(
+            compareByDescending<Triple<TrayItem, Int, Int>> { it.first.ok }
+                .thenByDescending { it.second }
+                .thenBy { it.third },
+        ).map { it.first }
+    }
+
+    /** Fichero completo de una imagen de la bandeja; lo descarga si todavía no está. */
+    suspend fun ensureFull(ctx: Context, item: TrayItem, frame: Frame): File? = withContext(Dispatchers.IO) {
+        val ready = item.full
+        if (ready != null && ready.exists()) {
+            ready
+        } else {
+            val candidate = item.candidate
+            if (candidate == null) null else ImageSearch.download(ctx, candidate, frame.targetWidth, frame.targetHeight)
         }
     }
 
-    suspend fun send(ctx: Context, proposals: List<Proposal>, progress: (String) -> Unit): String {
-        var sent = 0
-        for (p in proposals) {
-            progress("Enviando a ${p.frame.name}… (puede tardar si hay que despertarlo)")
+    /** Reparte las mejores imágenes entre los cuadros que pedía la orden, una distinta por cuadro. */
+    suspend fun autoAssign(
+        ctx: Context,
+        order: Order,
+        items: List<TrayItem>,
+        progress: (String) -> Unit,
+    ): Map<String, Pending> {
+        val cfg = Store.load(ctx)
+        val out = LinkedHashMap<String, Pending>()
+        val pool = items.filter { it.ok }.ifEmpty { items }
+        var index = 0
+        for (frame in targets(cfg, order)) {
+            var file: File? = null
+            var chosen: TrayItem? = null
+            while (file == null && index < pool.size) {
+                val item = pool[index]
+                index++
+                progress("Preparando imagen para ${frame.name}…")
+                file = ensureFull(ctx, item, frame)
+                if (file != null) chosen = item
+            }
+            if (file != null && chosen != null) {
+                out[frame.id] = Pending(chosen, file, chosen.cx, chosen.cy, 1f)
+            }
+        }
+        return out
+    }
+
+    /** Envía cada imagen pendiente a su cuadro. Devuelve el mensaje y los ids de cuadro que sí la recibieron. */
+    suspend fun send(
+        ctx: Context,
+        list: List<Pair<Frame, Pending>>,
+        progress: (String) -> Unit,
+    ): Pair<String, List<String>> {
+        val sent = ArrayList<String>()
+        for (pair in list) {
+            val frame = pair.first
+            val p = pair.second
+            progress("Enviando a ${frame.name}… (si está dormido, despertarlo puede tardar un minuto)")
             val jpeg = withContext(Dispatchers.Default) {
-                val bitmap = Renderer.fit(p.file, p.frame.targetWidth, p.frame.targetHeight)
+                val bitmap = Renderer.fit(p.file, frame.targetWidth, frame.targetHeight, p.cx, p.cy, p.zoom)
                 if (bitmap == null) {
                     null
                 } else {
@@ -140,20 +248,28 @@ object Assistant {
                     bytes
                 }
             }
-            if (jpeg != null && Pusher.push(ctx, p.frame, jpeg)) {
-                sent++
+            if (jpeg != null && Pusher.push(ctx, frame, jpeg)) {
+                sent.add(frame.id)
                 // Lo enviado también queda en la biblioteca (salvo que venga de una escena guardada).
-                if (!p.file.path.contains("/scenes/")) Gallery.addCopy(ctx, p.file, p.label)
+                if (!p.file.path.contains("/scenes/")) Gallery.addCopy(ctx, p.file, p.item.label)
             }
         }
-        return "Enviadas $sent de ${proposals.size}. El cuadro tarda en torno a medio minuto en repintar."
+        val failed = list.size - sent.size
+        val message = if (failed == 0) {
+            "Enviadas ${sent.size}. El cuadro tarda en torno a medio minuto en repintar."
+        } else {
+            "Enviadas ${sent.size}; $failed no respondieron. Mira ⚙ → Log para el detalle."
+        }
+        return Pair(message, sent)
     }
 
-    /** Borra descargas e imágenes generadas de órdenes anteriores (caché propia de la app). */
+    /** Limpia descargas temporales de más de un día (caché propia de la app). */
     fun clearCache(ctx: Context) {
         val files = ctx.cacheDir.listFiles() ?: return
+        val limit = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
         for (f in files) {
-            if (f.isFile && (f.name.startsWith("cand_") || f.name.startsWith("gen_"))) f.delete()
+            val temp = f.name.startsWith("cand_") || f.name.startsWith("th_") || f.name.startsWith("gen_")
+            if (f.isFile && temp && f.lastModified() < limit) f.delete()
         }
     }
 }

@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -23,7 +24,7 @@ object Renderer {
         return Pair(opts.outWidth, opts.outHeight)
     }
 
-    /** Miniatura para previsualizar en la app. */
+    /** Versión reducida para mostrar en la app. */
     fun preview(file: File, maxSide: Int): Bitmap? {
         val size = bounds(file) ?: return null
         var sample = 1
@@ -33,30 +34,69 @@ object Renderer {
         return BitmapFactory.decodeFile(file.path, opts)
     }
 
+    /** JPEG pequeño para enviarlo al modelo que revisa las candidatas. */
+    fun smallJpeg(file: File, maxSide: Int): ByteArray? {
+        val bitmap = preview(file, maxSide) ?: return null
+        val stream = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 80, stream)
+        bitmap.recycle()
+        return stream.toByteArray()
+    }
+
     /**
-     * Ajusta la imagen a la resolución nativa del cuadro: escala hasta cubrirlo y recorta
-     * centrado, sobre blanco puro y con algo más de saturación para el panel Spectra 6.
+     * Fracción de la imagen (ancho, alto, entre 0 y 1) que se ve en un cuadro de proporción
+     * targetAspect con el zoom dado. Con zoom 1 la imagen cubre el cuadro justo.
      */
-    fun fit(file: File, w: Int, h: Int): Bitmap? {
+    fun regionFraction(iw: Int, ih: Int, targetAspect: Float, zoom: Float): Pair<Float, Float> {
+        val imageAspect = iw / ih.toFloat()
+        var rw = 1f
+        var rh = 1f
+        if (imageAspect > targetAspect) rw = targetAspect / imageAspect else rh = imageAspect / targetAspect
+        val z = if (zoom < 1f) 1f else zoom
+        return Pair(rw / z, rh / z)
+    }
+
+    /** Recorte en píxeles de la imagen, centrado en (cx, cy) normalizados y sin salirse de ella. */
+    fun cropRect(iw: Int, ih: Int, targetAspect: Float, cx: Float, cy: Float, zoom: Float): RectF {
+        val region = regionFraction(iw, ih, targetAspect, zoom)
+        val rw = region.first
+        val rh = region.second
+        val centerX = cx.coerceIn(rw / 2f, 1f - rw / 2f)
+        val centerY = cy.coerceIn(rh / 2f, 1f - rh / 2f)
+        val left = (centerX - rw / 2f) * iw
+        val top = (centerY - rh / 2f) * ih
+        return RectF(left, top, left + rw * iw, top + rh * ih)
+    }
+
+    /**
+     * Compone la imagen a la resolución nativa del cuadro con el encuadre indicado, sobre blanco
+     * puro y con algo más de saturación para el panel Spectra 6.
+     */
+    fun fit(file: File, w: Int, h: Int, cx: Float, cy: Float, zoom: Float): Bitmap? {
         val size = bounds(file) ?: return null
+        val targetAspect = w / h.toFloat()
+        val region = regionFraction(size.first, size.second, targetAspect, zoom)
         var sample = 1
-        while (size.first / (sample * 2) >= w && size.second / (sample * 2) >= h) sample *= 2
+        while (region.first * size.first / (sample * 2) >= w) sample *= 2
         val opts = BitmapFactory.Options()
         opts.inSampleSize = sample
         val src = BitmapFactory.decodeFile(file.path, opts) ?: return null
 
+        val crop = cropRect(src.width, src.height, targetAspect, cx, cy, zoom)
+        val srcRect = Rect(
+            crop.left.toInt().coerceIn(0, src.width - 1),
+            crop.top.toInt().coerceIn(0, src.height - 1),
+            crop.right.toInt().coerceIn(1, src.width),
+            crop.bottom.toInt().coerceIn(1, src.height),
+        )
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         canvas.drawColor(Color.WHITE)
-        val scale = max(w / src.width.toFloat(), h / src.height.toFloat())
-        val dw = src.width * scale
-        val dh = src.height * scale
-        val dst = RectF((w - dw) / 2f, (h - dh) / 2f, (w + dw) / 2f, (h + dh) / 2f)
         val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
         val matrix = ColorMatrix()
         matrix.setSaturation(1.2f)
         paint.colorFilter = ColorMatrixColorFilter(matrix)
-        canvas.drawBitmap(src, null, dst, paint)
+        canvas.drawBitmap(src, srcRect, RectF(0f, 0f, w.toFloat(), h.toFloat()), paint)
         src.recycle()
         return out
     }
