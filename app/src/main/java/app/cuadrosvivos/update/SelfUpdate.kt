@@ -30,7 +30,7 @@ object SelfUpdate {
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
-    private fun installedBuild(ctx: Context): Long {
+    fun installedBuild(ctx: Context): Long {
         val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
         return PackageInfoCompat.getLongVersionCode(info)
     }

@@ -72,7 +72,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
+/** Se incrementa cada vez que la app vuelve a primer plano, para volver a buscar actualizaciones. */
+val resumeTick = mutableIntStateOf(0)
+
 class MainActivity : ComponentActivity() {
+    override fun onResume() {
+        super.onResume()
+        resumeTick.intValue++
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -98,7 +106,7 @@ fun App() {
     val scope = rememberCoroutineScope()
     var update by remember { mutableStateOf<UpdateInfo?>(null) }
     var updateStatus by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) { update = SelfUpdate.check(ctx) }
+    LaunchedEffect(resumeTick.intValue) { update = SelfUpdate.check(ctx) }
 
     val titles = listOf("Pedir", "Biblioteca", "Escenas", "Cuadros", "Ajustes", "Log")
     Scaffold { pad ->
@@ -639,6 +647,19 @@ fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
                 checking = false
             }
         }) { Text("Comprobar clave de Gemini") }
+        val appCtx = LocalContext.current.applicationContext
+        val installed = remember { SelfUpdate.installedBuild(appCtx) }
+        OutlinedButton(onClick = {
+            note = "Buscando actualización…"
+            scope.launch {
+                val info = SelfUpdate.check(appCtx)
+                note = if (info == null) {
+                    "No hay nada más nuevo que la compilación $installed (o no se pudo consultar GitHub)."
+                } else {
+                    SelfUpdate.install(appCtx, info)
+                }
+            }
+        }) { Text("Buscar actualización (instalada: $installed)") }
         if (note.isNotBlank()) Text(note)
         Text(
             "Las claves se guardan solo en este móvil, en el almacenamiento privado de la app.",
