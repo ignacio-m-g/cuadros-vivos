@@ -246,6 +246,7 @@ fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
     var checking by remember { mutableStateOf(false) }
     var textModel by remember { mutableStateOf(config.textModel) }
     var imageModel by remember { mutableStateOf(config.imageModel) }
+    var variants by remember { mutableStateOf(config.variants.toString()) }
     var note by remember { mutableStateOf("") }
 
     Column(
@@ -281,9 +282,15 @@ fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
             imageModel, { imageModel = it },
             label = { Text("Modelo de imagen") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
         )
+        OutlinedTextField(
+            variants, { variants = it },
+            label = { Text("Variantes por cuadro al generar (1 a 3; multiplica el coste)") },
+            singleLine = true, modifier = Modifier.fillMaxWidth(),
+        )
         Button(onClick = {
             change {
                 it.copy(
+                    variants = (variants.trim().toIntOrNull() ?: 1).coerceIn(1, 3),
                     geminiKey = gemini.trim(),
                     braveKey = brave.trim(),
                     serperKey = serper.trim(),

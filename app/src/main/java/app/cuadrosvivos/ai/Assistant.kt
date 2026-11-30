@@ -4,6 +4,7 @@ import android.content.Context
 import app.cuadrosvivos.data.Config
 import app.cuadrosvivos.data.Frame
 import app.cuadrosvivos.data.Gallery
+import app.cuadrosvivos.data.Scene
 import app.cuadrosvivos.data.Store
 import app.cuadrosvivos.engine.Renderer
 import app.cuadrosvivos.frame.Pusher
@@ -77,10 +78,13 @@ object Assistant {
         val out = ArrayList<TrayItem>()
         // Sin clave de Gemini, o si su cuota de imagen está agotada o no existe, se usa el generador gratuito.
         var useFree = cfg.geminiKey.isBlank()
-        for (frame in frames) {
+        // Con variantes, se generan varias por cuadro para elegir deslizando.
+        val total = frames.size * cfg.variants.coerceIn(1, 3)
+        for (n in 0 until total) {
+            val frame = frames[n % frames.size]
             var bytes: ByteArray? = null
             if (!useFree) {
-                progress("Generando imagen ${out.size + 1} de ${frames.size} con ${cfg.imageModel}… (hasta 2 min)")
+                progress("Generando imagen ${out.size + 1} de $total con ${cfg.imageModel}… (hasta 2 min)")
                 try {
                     bytes = Gemini.generateImage(cfg, order.prompt)
                 } catch (e: ApiException) {
@@ -94,7 +98,7 @@ object Assistant {
             }
             var label = "IA · ${order.prompt.take(120)}"
             if (bytes == null) {
-                progress("Generando imagen ${out.size + 1} de ${frames.size} con el generador gratuito… (hasta 2 min)")
+                progress("Generando imagen ${out.size + 1} de $total con el generador gratuito… (hasta 2 min)")
                 bytes = Pollinations.generate(order.prompt, frame.targetWidth / 2, frame.targetHeight / 2)
                 label = "IA gratuita · ${order.prompt.take(110)}"
             }
@@ -251,7 +255,8 @@ object Assistant {
             if (jpeg != null && Pusher.push(ctx, frame, jpeg)) {
                 sent.add(frame.id)
                 // Lo enviado también queda en la biblioteca (salvo que venga de una escena guardada).
-                if (!p.file.path.contains("/scenes/")) Gallery.addCopy(ctx, p.file, p.item.label)
+                val path = p.file.path
+                if (!path.contains("/scenes/") && !path.contains("/history/")) Gallery.addCopy(ctx, p.file, p.item.label)
             }
         }
         val failed = list.size - sent.size
@@ -261,6 +266,40 @@ object Assistant {
             "Enviadas ${sent.size}; $failed no respondieron. Mira ⚙ → Log para el detalle."
         }
         return Pair(message, sent)
+    }
+
+    /** Convierte una escena guardada en envíos, emparejando cada imagen con su cuadro actual. */
+    fun scenePendings(config: Config, scene: Scene): List<Pair<Frame, Pending>> {
+        val frames = config.frames.associateBy { it.id }
+        val out = ArrayList<Pair<Frame, Pending>>()
+        for (entry in scene.entries) {
+            val frame = frames[entry.frameId] ?: continue
+            val item = TrayItem(id = entry.file.path, thumb = entry.file, full = entry.file, candidate = null, label = scene.name)
+            out.add(Pair(frame, Pending(item, entry.file, entry.cx, entry.cy, entry.zoom)))
+        }
+        return out
+    }
+
+    /** Sustituye la imagen pendiente por una versión de más resolución hecha con el modelo de imagen. */
+    suspend fun upscale(ctx: Context, p: Pending): Pending = withContext(Dispatchers.IO) {
+        val cfg = Store.load(ctx)
+        if (cfg.geminiKey.isBlank()) throw IOException("Para mejorar la resolución hace falta la clave de Gemini")
+        val before = Renderer.bounds(p.file)
+        val jpeg = Renderer.jpegLimited(p.file, 2048) ?: throw IOException("No se pudo leer la imagen")
+        val bytes = Gemini.upscale(cfg, jpeg)
+        val label = "Mejorada · ${p.item.label}".take(160)
+        val file = Gallery.addBytes(ctx, bytes, label)
+        val after = Renderer.bounds(file)
+        if (after == null) {
+            Gallery.delete(ctx, file)
+            throw IOException("La imagen mejorada no es válida")
+        }
+        Store.log(ctx, "Mejora con IA: ${before?.first}x${before?.second} → ${after.first}x${after.second}")
+        if (before != null && after.first <= before.first) {
+            Gallery.delete(ctx, file)
+            throw IOException("El modelo no devolvió más resolución (${after.first}x${after.second})")
+        }
+        p.copy(item = p.item.copy(id = file.path, thumb = file, full = file, candidate = null, label = label), file = file)
     }
 
     /** Limpia descargas temporales de más de un día (caché propia de la app). */

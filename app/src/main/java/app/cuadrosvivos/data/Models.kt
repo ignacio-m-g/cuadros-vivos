@@ -56,6 +56,8 @@ data class Config(
     val serperKey: String = "",
     val textModel: String = "gemini-3.5-flash",
     val imageModel: String = "gemini-3.1-flash-image",
+    /** Cuántas imágenes se generan por cuadro para elegir (1 a 3). */
+    val variants: Int = 1,
 ) {
     fun toJson(): JSONObject {
         val arr = JSONArray()
@@ -67,6 +69,7 @@ data class Config(
         o.put("serperKey", serperKey)
         o.put("textModel", textModel)
         o.put("imageModel", imageModel)
+        o.put("variants", variants)
         return o
     }
 
@@ -85,6 +88,7 @@ data class Config(
                 serperKey = o.optString("serperKey"),
                 textModel = o.optString("textModel", defaults.textModel).ifBlank { defaults.textModel },
                 imageModel = o.optString("imageModel", defaults.imageModel).ifBlank { defaults.imageModel },
+                variants = o.optInt("variants", 1).coerceIn(1, 3),
             )
         }
     }

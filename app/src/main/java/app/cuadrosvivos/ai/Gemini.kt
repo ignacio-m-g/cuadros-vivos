@@ -260,6 +260,52 @@ Devuelve solo un array JSON con un objeto por imagen, con estos campos:
         return Order(mode, query, spoken, indexes)
     }
 
+    /**
+     * Pide al modelo de imagen que reproduzca la misma imagen a mayor resolución.
+     * No es un escalado exacto: el modelo redibuja y puede alterar detalles finos.
+     */
+    fun upscale(cfg: Config, jpeg: ByteArray): ByteArray {
+        val instruction = "Upscale this image to the highest possible resolution. Reproduce it exactly: " +
+            "same composition, framing, aspect ratio, colours, text and details. Do not add, remove, crop or " +
+            "restyle anything; only increase sharpness and resolution."
+        val inline = JSONObject()
+            .put("mimeType", "image/jpeg")
+            .put("data", Base64.encodeToString(jpeg, Base64.NO_WRAP))
+        val reqParts = JSONArray()
+        reqParts.put(JSONObject().put("inlineData", inline))
+        reqParts.put(JSONObject().put("text", instruction))
+        val content = JSONObject().put("role", "user").put("parts", reqParts)
+
+        val attempts = listOf(
+            JSONObject().put("imageSize", "4K"),
+            JSONObject().put("imageSize", "2K"),
+            null,
+        )
+        var lastError: Exception? = null
+        for (imageConfig in attempts) {
+            val gen = JSONObject()
+            gen.put("responseModalities", JSONArray().put("TEXT").put("IMAGE"))
+            if (imageConfig != null) gen.put("imageConfig", imageConfig)
+            val body = JSONObject()
+            body.put("contents", JSONArray().put(content))
+            body.put("generationConfig", gen)
+            try {
+                val p = parts(call(imageHttp, cfg.geminiKey, cfg.imageModel, body))
+                for (i in 0 until p.length()) {
+                    val part = p.optJSONObject(i) ?: continue
+                    val data = (part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data") ?: continue)
+                        .optString("data")
+                    if (data.isNotBlank()) return Base64.decode(data, Base64.DEFAULT)
+                }
+                throw IOException("El modelo no devolvió ninguna imagen")
+            } catch (e: ApiException) {
+                lastError = e
+                if (e.code != 400) throw e
+            }
+        }
+        throw lastError ?: IOException("No se pudo mejorar la imagen")
+    }
+
     /** Genera una imagen vertical. Devuelve los bytes (PNG o JPEG) tal como los entrega el modelo. */
     fun generateImage(cfg: Config, prompt: String): ByteArray {
         val fullPrompt = "$prompt\n\nVertical portrait poster composition that fills the whole frame, " +

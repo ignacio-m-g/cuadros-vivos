@@ -104,6 +104,7 @@ object Pusher {
                     if (frame.lastFile.isNotBlank()) client.delete(frame.lastFile)
                     Store.updateFrame(ctx, frame.id) { it.copy(lastFile = filename) }
                     thumbFile(ctx, frame.id).writeBytes(jpeg)
+                    History.add(ctx, frame.id, jpeg)
                     Store.log(ctx, "${frame.name}: imagen enviada (${jpeg.size / 1024} KB)")
                 } else {
                     Store.log(ctx, "${frame.name}: fallo al subir la imagen")

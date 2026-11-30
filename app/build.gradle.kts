@@ -13,7 +13,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 100 + ((project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 0)
-        versionName = "0.9-poc"
+        versionName = "0.10-poc"
     }
 
     signingConfigs {
@@ -52,5 +52,6 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

@@ -43,6 +43,15 @@ object Renderer {
         return stream.toByteArray()
     }
 
+    /** JPEG de buena calidad limitado a maxSide, para mandarlo a mejorar con IA. */
+    fun jpegLimited(file: File, maxSide: Int): ByteArray? {
+        val bitmap = preview(file, maxSide) ?: return null
+        val stream = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 92, stream)
+        bitmap.recycle()
+        return stream.toByteArray()
+    }
+
     /**
      * Fracción de la imagen (ancho, alto, entre 0 y 1) que se ve en un cuadro de proporción
      * targetAspect con el zoom dado. Con zoom 1 la imagen cubre el cuadro justo.

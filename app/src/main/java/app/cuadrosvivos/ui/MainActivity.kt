@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,6 +43,8 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -95,9 +98,13 @@ import app.cuadrosvivos.data.Frame
 import app.cuadrosvivos.data.Gallery
 import app.cuadrosvivos.data.Scene
 import app.cuadrosvivos.data.SceneEntry
+import app.cuadrosvivos.data.Schedule
+import app.cuadrosvivos.data.Schedules
 import app.cuadrosvivos.data.Scenes
 import app.cuadrosvivos.data.Store
 import app.cuadrosvivos.engine.Renderer
+import app.cuadrosvivos.engine.Scheduler
+import app.cuadrosvivos.frame.History
 import app.cuadrosvivos.frame.Pusher
 import app.cuadrosvivos.update.SelfUpdate
 import app.cuadrosvivos.update.UpdateInfo
@@ -119,6 +126,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        Scheduler.ensure(applicationContext)
         setContent {
             MaterialTheme {
                 Root()
@@ -201,17 +209,6 @@ fun SettingsScreen(
 
 // ---------------------------------------------------------------- Pared
 
-fun scenePendings(config: Config, scene: Scene): List<Pair<Frame, Pending>> {
-    val frames = config.frames.associateBy { it.id }
-    val out = ArrayList<Pair<Frame, Pending>>()
-    for (entry in scene.entries) {
-        val frame = frames[entry.frameId] ?: continue
-        val item = TrayItem(id = entry.file.path, thumb = entry.file, full = entry.file, candidate = null, label = scene.name)
-        out.add(Pair(frame, Pending(item, entry.file, entry.cx, entry.cy, entry.zoom)))
-    }
-    return out
-}
-
 @Composable
 fun WallScreen(
     ctx: Context,
@@ -232,6 +229,9 @@ fun WallScreen(
     var askSceneName by remember { mutableStateOf(false) }
     var gallery by remember { mutableStateOf(Gallery.list(ctx)) }
     var scenes by remember { mutableStateOf(Scenes.list(ctx)) }
+    var schedules by remember { mutableStateOf(Schedules.load(ctx)) }
+    var sheetFrameId by remember { mutableStateOf<String?>(null) }
+    var scheduleScene by remember { mutableStateOf<Scene?>(null) }
 
     // Lanza una tarea larga en el ámbito de la app; una sola a la vez.
     val launchTask: (suspend () -> Unit) -> Unit = { block ->
@@ -268,7 +268,7 @@ fun WallScreen(
                 val scene = Scenes.match(ctx, spoken)
                 if (scene != null) {
                     Wall.status = "Aplicando la escena «${scene.name}»…"
-                    val result = Assistant.send(ctx, scenePendings(config, scene)) { Wall.status = it }
+                    val result = Assistant.send(ctx, Assistant.scenePendings(config, scene)) { Wall.status = it }
                     Wall.status = result.first
                     reload()
                 } else {
@@ -385,17 +385,7 @@ fun WallScreen(
                             highlighted = hovered,
                             tick = Wall.tick,
                             onBounds = { frameBounds[frame.id] = it },
-                            onTap = {
-                                if (Wall.pending[frame.id] != null) {
-                                    adjustFrameId = frame.id
-                                } else {
-                                    launchTask {
-                                        Wall.status = "Comprobando ${frame.name}…"
-                                        Wall.status = Pusher.probe(ctx, frame)
-                                        reload()
-                                    }
-                                }
-                            },
+                            onTap = { sheetFrameId = frame.id },
                         )
                     }
                     TextButton(onClick = onSettings) { Text("⚙", fontSize = 24.sp) }
@@ -469,13 +459,16 @@ fun WallScreen(
                         )
                         else -> SceneList(
                             scenes = scenes,
+                            schedules = schedules,
+                            onSchedule = { scene -> scheduleScene = scene },
                             onLoad = { scene ->
-                                val loaded = scenePendings(config, scene)
+                                val loaded = Assistant.scenePendings(config, scene)
                                 Wall.pending = Wall.pending + loaded.map { Pair(it.first.id, it.second) }
                                 Wall.status = "Escena «${scene.name}» cargada en la pared. Pulsa Enviar."
                             },
                             onDelete = { scene ->
                                 Scenes.delete(ctx, scene.id)
+                                schedules = Schedules.remove(ctx, scene.id)
                                 scenes = Scenes.list(ctx)
                             },
                         )
@@ -532,6 +525,48 @@ fun WallScreen(
         )
     }
 
+    val sheetFrame = config.frames.firstOrNull { it.id == sheetFrameId }
+    if (sheetFrame != null) {
+        FrameSheet(
+            ctx = ctx,
+            frame = sheetFrame,
+            pending = Wall.pending[sheetFrame.id],
+            alternatives = Wall.results,
+            busy = Wall.busy,
+            onUse = { item -> assign(item, sheetFrame) },
+            onAdjust = {
+                adjustFrameId = sheetFrame.id
+                sheetFrameId = null
+            },
+            onRemove = { Wall.pending = Wall.pending - sheetFrame.id },
+            onProbe = {
+                launchTask {
+                    Wall.status = "Despertando y comprobando ${sheetFrame.name}… (hasta un minuto)"
+                    Wall.status = Pusher.probe(ctx, sheetFrame)
+                    reload()
+                }
+            },
+            onClose = { sheetFrameId = null },
+        )
+    }
+
+    val toSchedule = scheduleScene
+    if (toSchedule != null) {
+        ScheduleDialog(
+            scene = toSchedule,
+            existing = schedules.firstOrNull { it.sceneId == toSchedule.id },
+            onSave = { hour, minute, days ->
+                schedules = Schedules.set(ctx, Schedule(toSchedule.id, hour, minute, days))
+                scheduleScene = null
+            },
+            onRemove = {
+                schedules = Schedules.remove(ctx, toSchedule.id)
+                scheduleScene = null
+            },
+            onClose = { scheduleScene = null },
+        )
+    }
+
     val adjustId = adjustFrameId
     val adjustFrame = config.frames.firstOrNull { it.id == adjustId }
     val adjustPending = if (adjustId != null) Wall.pending[adjustId] else null
@@ -541,6 +576,17 @@ fun WallScreen(
             pending = adjustPending,
             onChange = { changed -> Wall.pending = Wall.pending + Pair(adjustFrame.id, changed) },
             onRemove = { Wall.pending = Wall.pending - adjustFrame.id },
+            onUpscale = {
+                launchTask {
+                    val current = Wall.pending[adjustFrame.id]
+                    if (current != null) {
+                        Wall.status = "Mejorando la resolución con IA… (hasta 2 min)"
+                        val better = Assistant.upscale(ctx, current)
+                        Wall.pending = Wall.pending + Pair(adjustFrame.id, better)
+                        Wall.status = "Resolución mejorada. Revisa que no haya cambiado detalles."
+                    }
+                }
+            },
             onClose = { adjustFrameId = null },
         )
     }
@@ -637,9 +683,11 @@ fun FrameTile(
         }
         Text(frame.name.ifBlank { "Cuadro" }, style = MaterialTheme.typography.labelMedium)
         val noBle = frame.bleMac.isBlank()
+        val lowBattery = frame.battery in 0..20
         val sub = when {
             pending != null -> "pendiente"
             noBle -> "sin Bluetooth"
+            lowBattery -> "batería baja ${frame.battery}%"
             frame.battery >= 0 -> "${frame.battery}%"
             else -> ""
         }
@@ -647,7 +695,7 @@ fun FrameTile(
             Text(
                 sub,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (noBle && pending == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if ((noBle || lowBattery) && pending == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
@@ -726,7 +774,13 @@ fun TrayThumb(
 }
 
 @Composable
-fun SceneList(scenes: List<Scene>, onLoad: (Scene) -> Unit, onDelete: (Scene) -> Unit) {
+fun SceneList(
+    scenes: List<Scene>,
+    schedules: List<Schedule>,
+    onLoad: (Scene) -> Unit,
+    onSchedule: (Scene) -> Unit,
+    onDelete: (Scene) -> Unit,
+) {
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -754,8 +808,13 @@ fun SceneList(scenes: List<Scene>, onLoad: (Scene) -> Unit, onDelete: (Scene) ->
                     }
                     Column(Modifier.weight(1f)) {
                         Text(scene.name, style = MaterialTheme.typography.titleSmall)
+                        val schedule = schedules.firstOrNull { it.sceneId == scene.id }
+                        if (schedule != null) {
+                            Text("⏰ ${schedule.label}", style = MaterialTheme.typography.labelSmall)
+                        }
                         Row {
                             TextButton(onClick = { onLoad(scene) }) { Text("Cargar") }
+                            TextButton(onClick = { onSchedule(scene) }) { Text("Programar") }
                             TextButton(onClick = { onDelete(scene) }) { Text("Borrar") }
                         }
                     }
@@ -811,9 +870,11 @@ fun AdjustDialog(
     pending: Pending,
     onChange: (Pending) -> Unit,
     onRemove: () -> Unit,
+    onUpscale: () -> Unit,
     onClose: () -> Unit,
 ) {
     val bitmap = remember(pending.file.path) { Renderer.preview(pending.file, 1400)?.asImageBitmap() }
+    val dims = remember(pending.file.path) { Renderer.bounds(pending.file) }
     var cx by remember { mutableFloatStateOf(pending.cx) }
     var cy by remember { mutableFloatStateOf(pending.cy) }
     var zoom by remember { mutableFloatStateOf(pending.zoom) }
@@ -831,6 +892,15 @@ fun AdjustDialog(
                     "Arrastra para mover y pellizca para ampliar. Lo que ves es lo que saldrá.",
                     style = MaterialTheme.typography.bodySmall,
                 )
+                if (dims != null) {
+                    val short = dims.first < frame.targetWidth * 0.8f || dims.second < frame.targetHeight * 0.8f
+                    val advice = if (short) " Se queda corta: «Mejorar con IA» la redibuja a más resolución (tiene coste)." else ""
+                    Text(
+                        "Imagen de ${dims.first}x${dims.second}; el cuadro es de ${frame.targetWidth}x${frame.targetHeight}.$advice",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                if (Wall.busy && Wall.status.isNotBlank()) Text(Wall.status, style = MaterialTheme.typography.bodySmall)
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     if (bitmap != null) {
                         CropCanvas(
@@ -867,10 +937,188 @@ fun AdjustDialog(
                         cy = pending.item.cy
                         zoom = 1f
                     }) { Text("Automático") }
+                    TextButton(enabled = !Wall.busy, onClick = {
+                        onChange(pending.copy(cx = cx, cy = cy, zoom = zoom))
+                        onUpscale()
+                    }) { Text("Mejorar con IA") }
                     Spacer(Modifier.weight(1f))
                     Button(onClick = done) { Text("Listo") }
                 }
             }
         }
     }
+}
+
+/** Ficha de un cuadro: carrusel de alternativas, anteriores y comprobación. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun FrameSheet(
+    ctx: Context,
+    frame: Frame,
+    pending: Pending?,
+    alternatives: List<TrayItem>,
+    busy: Boolean,
+    onUse: (TrayItem) -> Unit,
+    onAdjust: () -> Unit,
+    onRemove: () -> Unit,
+    onProbe: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val currentId = pending?.item?.id
+    val list = remember(alternatives, currentId) {
+        val base = ArrayList<TrayItem>()
+        val current = pending?.item
+        if (current != null && alternatives.none { it.id == current.id }) base.add(current)
+        base.addAll(alternatives)
+        base
+    }
+    val aspect = frame.targetWidth / frame.targetHeight.toFloat()
+    val history = remember(frame.id, Wall.tick) { History.list(ctx, frame.id) }
+
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(frame.name.ifBlank { "Cuadro" }, style = MaterialTheme.typography.titleMedium)
+                        val battery = if (frame.battery >= 0) "batería ${frame.battery}%" else "batería sin leer"
+                        val ble = if (frame.bleMac.isBlank()) "sin Bluetooth configurado" else "Bluetooth configurado"
+                        Text(
+                            "${frame.targetWidth}x${frame.targetHeight} · $battery · $ble",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    TextButton(onClick = onClose) { Text("Cerrar") }
+                }
+                if (busy && Wall.status.isNotBlank()) Text(Wall.status, style = MaterialTheme.typography.bodySmall)
+
+                if (list.isNotEmpty()) {
+                    val start = max(0, list.indexOfFirst { it.id == currentId })
+                    val pagerState = rememberPagerState(initialPage = start, pageCount = { list.size })
+                    Text(
+                        "Desliza para ver alternativas · ${pagerState.currentPage + 1} de ${list.size}",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    HorizontalPager(state = pagerState, modifier = Modifier.weight(1f).fillMaxWidth()) { page ->
+                        val item = list[page]
+                        val full = item.full
+                        val source = if (full != null && full.exists()) full else item.thumb
+                        val bitmap = remember(item.id) {
+                            if (source != null) Renderer.preview(source, 1000)?.asImageBitmap() else null
+                        }
+                        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .aspectRatio(aspect, matchHeightConstraintsFirst = true)
+                                    .background(Color.White)
+                                    .border(1.dp, MaterialTheme.colorScheme.outline),
+                            ) {
+                                if (bitmap != null) CropCanvas(bitmap, item.cx, item.cy, 1f, Modifier.fillMaxSize())
+                            }
+                            Text(item.label, style = MaterialTheme.typography.bodySmall, maxLines = 2)
+                        }
+                    }
+                    val shown = list[pagerState.currentPage.coerceIn(0, list.size - 1)]
+                    val isCurrent = currentId != null && currentId == shown.id
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(enabled = !busy && !isCurrent, onClick = { onUse(shown) }) {
+                            Text(if (isCurrent) "Elegida" else "Usar esta")
+                        }
+                        if (pending != null) {
+                            TextButton(onClick = onAdjust) { Text("Encuadrar") }
+                            TextButton(onClick = onRemove) { Text("Quitar") }
+                        }
+                    }
+                } else {
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        val thumb = Pusher.thumbFile(ctx, frame.id)
+                        val bitmap = remember(frame.id, thumb.lastModified()) {
+                            if (thumb.exists()) Renderer.preview(thumb, 1000)?.asImageBitmap() else null
+                        }
+                        if (bitmap != null) {
+                            Image(bitmap = bitmap, contentDescription = null, modifier = Modifier.fillMaxSize())
+                        } else {
+                            Text("Pide algo en la barra de abajo o arrastra una imagen a este cuadro.")
+                        }
+                    }
+                }
+
+                if (history.isNotEmpty()) {
+                    Text("Anteriores en este cuadro (toca para volver a ponerla)", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        for (file in history) {
+                            val bitmap = remember(file.path) { Renderer.preview(file, 200)?.asImageBitmap() }
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .width(56.dp)
+                                        .height(80.dp)
+                                        .clickable(enabled = !busy) {
+                                            onUse(TrayItem(id = file.path, thumb = file, full = file, candidate = null, label = "Anterior"))
+                                        },
+                                )
+                            }
+                        }
+                    }
+                }
+                OutlinedButton(enabled = !busy, onClick = onProbe) { Text("Despertar y comprobar") }
+            }
+        }
+    }
+}
+
+@Composable
+fun ScheduleDialog(
+    scene: Scene,
+    existing: Schedule?,
+    onSave: (Int, Int, String) -> Unit,
+    onRemove: () -> Unit,
+    onClose: () -> Unit,
+) {
+    var time by remember { mutableStateOf(if (existing != null) "%02d:%02d".format(existing.hour, existing.minute) else "08:00") }
+    var days by remember { mutableStateOf(existing?.days ?: "all") }
+    val parts = time.trim().split(":", ".", "h")
+    val hour = parts.getOrNull(0)?.trim()?.toIntOrNull()
+    val minute = if (parts.size > 1) parts[1].trim().toIntOrNull() else 0
+    val valid = hour != null && minute != null && hour in 0..23 && minute in 0..59
+
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Programar «${scene.name}»") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(time, { time = it }, label = { Text("Hora (HH:MM)") }, singleLine = true)
+                val options = listOf(Pair("all", "Todos los días"), Pair("weekdays", "De lunes a viernes"), Pair("weekend", "Fines de semana"))
+                for (option in options) {
+                    if (days == option.first) {
+                        Button(onClick = {}, modifier = Modifier.fillMaxWidth()) { Text(option.second) }
+                    } else {
+                        OutlinedButton(onClick = { days = option.first }, modifier = Modifier.fillMaxWidth()) { Text(option.second) }
+                    }
+                }
+                Text(
+                    "Se aplica sola con el móvil en casa. Android puede retrasarla hasta media hora o más si el móvil está en reposo.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = valid, onClick = {
+                if (hour != null && minute != null) onSave(hour, minute, days)
+            }) { Text("Guardar") }
+        },
+        dismissButton = {
+            Row {
+                if (existing != null) TextButton(onClick = onRemove) { Text("Quitar") }
+                TextButton(onClick = onClose) { Text("Cancelar") }
+            }
+        },
+    )
 }
