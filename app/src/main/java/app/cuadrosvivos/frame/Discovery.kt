@@ -94,6 +94,7 @@ object Discovery {
                 Store.log(ctx, "BLE $mark · ${d.name.ifBlank { "(sin nombre)" }} · ${d.mac} · ${d.rssi} dBm")
             }
             val candidates = nearby.filter { it.isFrame }
+            val knownByIpEarly = known.associateBy { it.ip }
             for (candidate in candidates) {
                 val mac = candidate.mac
                 if (known.any { it.bleMac.equals(mac, ignoreCase = true) }) continue
@@ -109,6 +110,23 @@ object Discovery {
                     if (fresh.isNotEmpty()) break
                 }
                 if (fresh.size == 1) macByIp[fresh.first()] = mac else spareMacs.add(mac)
+            }
+
+            // Emparejamiento por nombre: el cuadro se anuncia por Bluetooth con su nombre (quizá truncado).
+            val usedMacs = HashSet<String>()
+            for (k in known) if (k.bleMac.isNotBlank()) usedMacs.add(k.bleMac.uppercase())
+            usedMacs.addAll(macByIp.values.map { it.uppercase() })
+            for ((ip, info) in found) {
+                if (macByIp.containsKey(ip) || !knownByIpEarly[ip]?.bleMac.isNullOrBlank()) continue
+                val matches = nearby.filter {
+                    BleWaker.nameMatches(info.optString("name"), it.name) && !usedMacs.contains(it.mac.uppercase())
+                }
+                // Solo si es inequívoco; con dos cuadros de nombre parecido se aprende al despertarlos.
+                if (matches.size == 1) {
+                    macByIp[ip] = matches[0].mac
+                    usedMacs.add(matches[0].mac.uppercase())
+                    Store.log(ctx, "Emparejado $ip con BLE ${matches[0].mac} por nombre")
+                }
             }
 
             // Emparejamiento directo por la MAC que declara cada cuadro despierto.

@@ -42,23 +42,58 @@ object Pusher {
         }
     }
 
-    private suspend fun reach(ctx: Context, frame: Frame): JSONObject? {
-        val client = FrameClient(frame.ip)
-        val direct = client.deviceInfo()
-        if (direct != null) return direct
-        if (frame.bleMac.isBlank()) {
-            Store.log(ctx, "${frame.name}: dormido y sin MAC Bluetooth configurada; no se puede despertar")
-            return null
-        }
-
-        val woke = BleWaker.wake(ctx, frame.bleMac)
-        Store.log(ctx, "${frame.name}: despertar por Bluetooth ${if (woke) "OK" else "fallo"} (${BleWaker.lastDetail})")
-        // Tras despertar, el cuadro tarda unos segundos en volver a la Wi-Fi.
-        repeat(20) {
+    /** Tras un despertar, espera a que el cuadro vuelva a la Wi-Fi y responda. */
+    private suspend fun waitOnline(client: FrameClient, tries: Int): JSONObject? {
+        repeat(tries) {
             delay(3000L)
             val info = client.deviceInfo()
             if (info != null) return info
         }
+        return null
+    }
+
+    /**
+     * MAC Bluetooth candidatas para un cuadro que aún no la tiene: dispositivos cercanos cuyo
+     * nombre anunciado coincide con el del cuadro (o, si no hay, los que parecen cuadros),
+     * descartando las ya asignadas a otros cuadros. La más cercana primero.
+     */
+    private suspend fun guessMacs(ctx: Context, frame: Frame): List<String> {
+        val taken = Store.load(ctx).frames.filter { it.id != frame.id }.map { it.bleMac.uppercase() }.filter { it.isNotBlank() }
+        val nearby = BleWaker.scan(ctx, 12_000L).filter { !taken.contains(it.mac.uppercase()) }
+        val byName = nearby.filter { BleWaker.nameMatches(frame.name, it.name) }
+        val pool = if (byName.isNotEmpty()) byName else nearby.filter { it.isFrame }
+        return pool.sortedByDescending { it.rssi }.map { it.mac }.take(4)
+    }
+
+    private suspend fun reach(ctx: Context, frame: Frame): JSONObject? {
+        val client = FrameClient(frame.ip)
+        val direct = client.deviceInfo()
+        if (direct != null) return direct
+
+        if (frame.bleMac.isNotBlank()) {
+            val woke = BleWaker.wake(ctx, frame.bleMac)
+            Store.log(ctx, "${frame.name}: despertar por Bluetooth ${if (woke) "OK" else "fallo"} (${BleWaker.lastDetail})")
+            return waitOnline(client, 20)
+        }
+
+        // Sin MAC: se prueban las candidatas una a una; la que consiga despertarlo es la suya y se guarda.
+        val candidates = guessMacs(ctx, frame)
+        if (candidates.isEmpty()) {
+            Store.log(ctx, "${frame.name}: dormido y sin MAC Bluetooth; ningún dispositivo cercano coincide con su nombre (${BleWaker.lastDetail})")
+            return null
+        }
+        for (mac in candidates) {
+            val woke = BleWaker.wake(ctx, mac)
+            Store.log(ctx, "${frame.name}: probando $mac: ${if (woke) "pulso enviado" else "fallo"} (${BleWaker.lastDetail})")
+            if (!woke) continue
+            val info = waitOnline(client, 10)
+            if (info != null) {
+                Store.updateFrame(ctx, frame.id) { it.copy(bleMac = mac.uppercase()) }
+                Store.log(ctx, "${frame.name}: MAC Bluetooth aprendida ($mac)")
+                return info
+            }
+        }
+        Store.log(ctx, "${frame.name}: ninguna candidata lo despertó")
         return null
     }
 

@@ -79,6 +79,17 @@ object BleWaker {
             n.contains("canvas") || n.contains("arpobot")
     }
 
+    /**
+     * El cuadro se anuncia por Bluetooth con su propio nombre, a veces truncado
+     * ("Marco grande Izq" aparece como "Marco grand"). Coinciden si uno es prefijo del otro.
+     */
+    fun nameMatches(frameName: String, bleName: String): Boolean {
+        val a = frameName.trim().lowercase()
+        val b = bleName.trim().lowercase()
+        if (a.length < 4 || b.length < 4) return false
+        return a.startsWith(b) || b.startsWith(a)
+    }
+
     /** Escaneo de todos los dispositivos BLE cercanos; los que parecen cuadros van primero. */
     suspend fun scan(ctx: Context, millis: Long = 7000L): List<BleDevice> {
         if (!canScan(ctx)) {
