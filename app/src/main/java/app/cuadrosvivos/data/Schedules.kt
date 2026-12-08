@@ -27,6 +27,7 @@ data class Schedule(
 
 object Schedules {
     private const val FILE = "schedules.json"
+    private const val CHECKED_FILE = "schedules_checked.txt"
     private val lock = Any()
 
     fun load(ctx: Context): List<Schedule> {
@@ -67,6 +68,23 @@ object Schedules {
             arr.put(o)
         }
         File(ctx.filesDir, FILE).writeText(arr.toString())
+    }
+
+    /** Momento de la última pasada en segundo plano, para poder comprobar que Android la ejecuta. */
+    fun markChecked(ctx: Context) {
+        try {
+            File(ctx.filesDir, CHECKED_FILE).writeText(System.currentTimeMillis().toString())
+        } catch (e: Exception) {
+            // no crítico
+        }
+    }
+
+    fun lastChecked(ctx: Context): Long {
+        return try {
+            File(ctx.filesDir, CHECKED_FILE).readText().trim().toLong()
+        } catch (e: Exception) {
+            0L
+        }
     }
 
     /** Una programación por escena: la nueva sustituye a la anterior. */

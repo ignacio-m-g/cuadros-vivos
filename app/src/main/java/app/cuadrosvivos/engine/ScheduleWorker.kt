@@ -39,6 +39,7 @@ object Scheduler {
     }
 
     suspend fun runDue(ctx: Context) {
+        Schedules.markChecked(ctx)
         val cal = Calendar.getInstance()
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val nowMinutes = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)

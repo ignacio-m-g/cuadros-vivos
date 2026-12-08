@@ -36,6 +36,7 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -263,6 +264,22 @@ fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
     var imageModel by remember { mutableStateOf(config.imageModel) }
     var variants by remember { mutableStateOf(config.variants.toString()) }
     var note by remember { mutableStateOf("") }
+
+    // Se guarda al salir de la pantalla, aunque no se pulse "Guardar".
+    DisposableEffect(Unit) {
+        onDispose {
+            change {
+                it.copy(
+                    variants = (variants.trim().toIntOrNull() ?: 1).coerceIn(1, 3),
+                    geminiKey = gemini.trim(),
+                    braveKey = brave.trim(),
+                    serperKey = serper.trim(),
+                    textModel = textModel.trim().ifBlank { Config().textModel },
+                    imageModel = imageModel.trim().ifBlank { Config().imageModel },
+                )
+            }
+        }
+    }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),

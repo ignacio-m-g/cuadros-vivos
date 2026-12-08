@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -203,6 +204,26 @@ object Assistant {
         }
     }
 
+    /**
+     * Descarga en segundo plano la versión completa de las mejores candidatas, para que el
+     * carrusel las enseñe nítidas y elegir una sea inmediato. onReady recibe cada una al llegar.
+     */
+    suspend fun prefetch(
+        ctx: Context,
+        items: List<TrayItem>,
+        frame: Frame,
+        limit: Int,
+        onReady: (TrayItem) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val wanted = items.filter { it.ok && it.full == null && it.candidate != null }.take(limit)
+        for (item in wanted) {
+            ensureActive()
+            val candidate = item.candidate ?: continue
+            val file = ImageSearch.download(ctx, candidate, frame.targetWidth, frame.targetHeight)
+            if (file != null) onReady(item.copy(full = file))
+        }
+    }
+
     /** Reparte las mejores imágenes entre los cuadros que pedía la orden, una distinta por cuadro. */
     suspend fun autoAssign(
         ctx: Context,
@@ -225,7 +246,8 @@ object Assistant {
                 if (file != null) chosen = item
             }
             if (file != null && chosen != null) {
-                out[frame.id] = Pending(chosen, file, chosen.cx, chosen.cy, 1f)
+                val ready = chosen.copy(full = file)
+                out[frame.id] = Pending(ready, file, ready.cx, ready.cy, 1f)
             }
         }
         return out

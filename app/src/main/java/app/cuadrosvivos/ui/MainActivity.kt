@@ -95,6 +95,8 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -125,6 +127,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -172,6 +178,8 @@ object Wall {
     var activeFrame by mutableStateOf<String?>(null)
     /** Tarea en curso, para poder cancelarla. */
     var job: Job? = null
+    /** Descarga en segundo plano de las candidatas a resolución completa. */
+    var prefetch: Job? = null
 }
 
 @Composable
@@ -264,6 +272,9 @@ fun WallScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val haptic = LocalHapticFeedback.current
     var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    var libQuery by remember { mutableStateOf("") }
+    var selecting by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf(setOf<String>()) }
 
     // Lanza una tarea larga en el ámbito de la app; una sola a la vez.
     val launchTask: (suspend () -> Unit) -> Unit = { block ->
@@ -299,7 +310,9 @@ fun WallScreen(
             if (file == null) {
                 Wall.status = "No se pudo descargar esa imagen; prueba con otra."
             } else {
-                Wall.pending = Wall.pending + Pair(frame.id, Pending(item, file, item.cx, item.cy, 1f))
+                val ready = item.copy(full = file)
+                Wall.results = Wall.results.map { if (it.id == ready.id) ready else it }
+                Wall.pending = Wall.pending + Pair(frame.id, Pending(ready, file, item.cx, item.cy, 1f))
                 Wall.status = "Pendiente en ${frame.name}. Toca el cuadro para ajustar el encuadre y pulsa Enviar."
             }
         }
@@ -324,6 +337,21 @@ fun WallScreen(
                     Wall.segment = 0
                     val auto = Assistant.autoAssign(ctx, order, items) { Wall.status = it }
                     Wall.pending = Wall.pending + auto
+                    Wall.results = items.map { i -> auto.values.firstOrNull { it.item.id == i.id }?.item ?: i }
+                    // El resto de candidatas se bajan en segundo plano para verlas nítidas en el carrusel.
+                    Wall.prefetch?.cancel()
+                    val target = config.frames.getOrNull(order.frames.firstOrNull() ?: 0)
+                    if (target != null && order.mode == "search") {
+                        Wall.prefetch = scope.launch {
+                            try {
+                                Assistant.prefetch(ctx, Wall.results, target, 8) { ready ->
+                                    Wall.results = Wall.results.map { if (it.id == ready.id) ready else it }
+                                }
+                            } catch (e: Exception) {
+                                // cancelada o sin red: se quedan las miniaturas
+                            }
+                        }
+                    }
                     Wall.status = if (auto.isEmpty()) {
                         "Arrastra una imagen a un cuadro."
                     } else {
@@ -406,7 +434,7 @@ fun WallScreen(
                         } catch (e: Exception) {
                             Wall.status = "Este móvil no tiene reconocimiento de voz disponible"
                         }
-                    }) { Text("🎤", fontSize = 22.sp) }
+                    }, modifier = Modifier.semantics { contentDescription = "Dictar la petición" }) { Text("🎤", fontSize = 22.sp) }
                     OutlinedTextField(
                         Wall.text, { Wall.text = it },
                         placeholder = { Text("¿Qué pongo en los cuadros?") },
@@ -420,7 +448,11 @@ fun WallScreen(
                             }
                         },
                     )
-                    Button(enabled = !Wall.busy && Wall.text.isNotBlank(), onClick = { submit(Wall.text) }) {
+                    Button(
+                        enabled = !Wall.busy && Wall.text.isNotBlank(),
+                        onClick = { submit(Wall.text) },
+                        modifier = Modifier.semantics { contentDescription = "Enviar la petición" },
+                    ) {
                         Text("➤")
                     }
                 }
@@ -447,7 +479,9 @@ fun WallScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("Cuadros Vivos", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = onSettings) { Text("⚙", fontSize = 22.sp) }
+                    TextButton(onClick = onSettings, modifier = Modifier.semantics { contentDescription = "Configuración" }) {
+                        Text("⚙", fontSize = 22.sp)
+                    }
                 }
 
                 // La pared: cada cuadro con lo que muestra o lo que tiene pendiente.
@@ -555,15 +589,62 @@ fun WallScreen(
                         0 -> TrayGrid(
                             Wall.results,
                             "Pide algo abajo, por voz o escrito: «un póster de Star Wars en el cuadro izquierda», «genera un bosque nevado para cada cuadro».",
-                            used, onOpen, onDragStart, onDrag, onDragEnd,
+                            used, emptySet(), onOpen, onDragStart, onDrag, onDragEnd,
                         )
-                        1 -> TrayGrid(
-                            gallery.take(60).map { g ->
-                                TrayItem(id = g.file.path, thumb = g.file, full = g.file, candidate = null, label = g.label)
-                            },
-                            "Aquí quedan las imágenes generadas y las que envíes a un cuadro.",
-                            used, onOpen, onDragStart, onDrag, onDragEnd,
-                        )
+                        1 -> Column {
+                            Row(
+                                Modifier.padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedTextField(
+                                    libQuery, { libQuery = it },
+                                    placeholder = { Text("Buscar en la biblioteca") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = {
+                                    selecting = !selecting
+                                    selected = emptySet()
+                                }) { Text(if (selecting) "Hecho" else "Seleccionar") }
+                            }
+                            Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                val megabytes = gallery.sumOf { it.file.length() } / (1024L * 1024L)
+                                Text(
+                                    "${gallery.size} imágenes · $megabytes MB",
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                                if (selecting && selected.isNotEmpty()) {
+                                    TextButton(onClick = {
+                                        val paths = selected
+                                        confirm = Pair("¿Borrar ${paths.size} imágenes de la biblioteca?") {
+                                            for (path in paths) Gallery.delete(ctx, File(path))
+                                            gallery = Gallery.list(ctx)
+                                            selected = emptySet()
+                                            selecting = false
+                                        }
+                                    }) { Text("Borrar (${selected.size})") }
+                                }
+                            }
+                            val shown = gallery
+                                .filter { libQuery.isBlank() || it.label.contains(libQuery.trim(), ignoreCase = true) }
+                                .take(90)
+                            val onLibraryTap: (TrayItem) -> Unit = { item ->
+                                if (selecting) {
+                                    selected = if (selected.contains(item.id)) selected - item.id else selected + item.id
+                                } else {
+                                    openItem = item
+                                }
+                            }
+                            TrayGrid(
+                                shown.map { g ->
+                                    TrayItem(id = g.file.path, thumb = g.file, full = g.file, candidate = null, label = g.label)
+                                },
+                                if (libQuery.isBlank()) "Aquí quedan las imágenes generadas y las que envíes a un cuadro." else "Nada coincide con esa búsqueda.",
+                                used, selected, onLibraryTap, onDragStart, onDrag, onDragEnd,
+                            )
+                        }
                         else -> SceneList(
                             scenes = scenes,
                             schedules = schedules,
@@ -685,6 +766,7 @@ fun WallScreen(
         ScheduleDialog(
             scene = toSchedule,
             existing = schedules.firstOrNull { it.sceneId == toSchedule.id },
+            lastCheck = Schedules.lastChecked(ctx),
             onSave = { hour, minute, days ->
                 schedules = Schedules.set(ctx, Schedule(toSchedule.id, hour, minute, days))
                 scheduleScene = null
@@ -792,6 +874,9 @@ fun FrameTile(
                 .background(Color.White)
                 .border(borderWidth, borderColor)
                 .onGloballyPositioned { onBounds(it.boundsInRoot()) }
+                .semantics {
+                    contentDescription = "Cuadro ${frame.name}" + if (pending != null) ", con imagen pendiente de enviar" else ""
+                }
                 .clickable { onTap() },
         ) {
             if (pending != null) {
@@ -838,6 +923,7 @@ fun TrayGrid(
     list: List<TrayItem>,
     emptyText: String,
     used: Map<String, String>,
+    selected: Set<String>,
     onTap: (TrayItem) -> Unit,
     onDragStart: (TrayItem, Offset) -> Unit,
     onDrag: (Offset) -> Unit,
@@ -859,7 +945,7 @@ fun TrayGrid(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(list, key = { it.id }) { item ->
-                    TrayThumb(item, used[item.id], onTap, onDragStart, onDrag, onDragEnd)
+                    TrayThumb(item, used[item.id], selected.contains(item.id), onTap, onDragStart, onDrag, onDragEnd)
                 }
             }
         }
@@ -870,6 +956,7 @@ fun TrayGrid(
 fun TrayThumb(
     item: TrayItem,
     usedBy: String?,
+    selected: Boolean,
     onTap: (TrayItem) -> Unit,
     onDragStart: (TrayItem, Offset) -> Unit,
     onDrag: (Offset) -> Unit,
@@ -882,6 +969,7 @@ fun TrayThumb(
         Modifier
             .aspectRatio(0.706f)
             .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(if (selected) 4.dp else 0.dp, if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
             .onGloballyPositioned { origin = it.positionInRoot() }
             .pointerInput(item.id) {
                 detectDragGesturesAfterLongPress(
@@ -899,7 +987,7 @@ fun TrayThumb(
         if (bitmap != null) {
             Image(
                 bitmap = bitmap,
-                contentDescription = null,
+                contentDescription = item.label.ifBlank { "Imagen" },
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize().alpha(if (item.ok) 1f else 0.45f),
             )
@@ -1168,7 +1256,7 @@ fun FrameSheet(
                         val item = list[page]
                         val full = item.full
                         val source = if (full != null && full.exists()) full else item.thumb
-                        val bitmap = remember(item.id) {
+                        val bitmap = remember(item.id, source?.path) {
                             if (source != null) Renderer.preview(source, 1000)?.asImageBitmap() else null
                         }
                         Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1181,7 +1269,8 @@ fun FrameSheet(
                             ) {
                                 if (bitmap != null) CropCanvas(bitmap, item.cx, item.cy, 1f, Modifier.fillMaxSize())
                             }
-                            Text(item.label, style = MaterialTheme.typography.bodySmall, maxLines = 2)
+                            val quality = if (full != null && full.exists()) "" else " · vista previa, cargando la completa…"
+                            Text(item.label + quality, style = MaterialTheme.typography.bodySmall, maxLines = 2)
                         }
                     }
                     val shown = list[pagerState.currentPage.coerceIn(0, list.size - 1)]
@@ -1248,6 +1337,7 @@ fun FrameSheet(
 fun ScheduleDialog(
     scene: Scene,
     existing: Schedule?,
+    lastCheck: Long,
     onSave: (Int, Int, String) -> Unit,
     onRemove: () -> Unit,
     onClose: () -> Unit,
@@ -1277,6 +1367,13 @@ fun ScheduleDialog(
                     "Se aplica sola con el móvil en casa. Android puede retrasarla hasta media hora o más si el móvil está en reposo.",
                     style = MaterialTheme.typography.bodySmall,
                 )
+                val checked = if (lastCheck > 0L) {
+                    "Última comprobación automática: " + SimpleDateFormat("dd/MM HH:mm", Locale.US).format(Date(lastCheck))
+                } else {
+                    "Todavía no ha habido ninguna comprobación automática."
+                }
+                val ran = if (existing != null && existing.lastRun.isNotBlank()) " Última vez aplicada: ${existing.lastRun}." else ""
+                Text(checked + "." + ran, style = MaterialTheme.typography.bodySmall)
             }
         },
         confirmButton = {
