@@ -3,6 +3,7 @@ package app.cuadrosvivos.ui
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
@@ -20,6 +21,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,10 +48,13 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -59,6 +64,10 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -77,12 +86,16 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -108,7 +121,9 @@ import app.cuadrosvivos.frame.History
 import app.cuadrosvivos.frame.Pusher
 import app.cuadrosvivos.update.SelfUpdate
 import app.cuadrosvivos.update.UpdateInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.max
 import kotlin.math.min
@@ -128,7 +143,14 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         Scheduler.ensure(applicationContext)
         setContent {
-            MaterialTheme {
+            val context = LocalContext.current
+            val dark = isSystemInDarkTheme()
+            val scheme = if (Build.VERSION.SDK_INT >= 31) {
+                if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            } else {
+                if (dark) darkColorScheme() else lightColorScheme()
+            }
+            MaterialTheme(colorScheme = scheme) {
                 Root()
             }
         }
@@ -144,6 +166,12 @@ object Wall {
     var pending by mutableStateOf(mapOf<String, Pending>())
     var segment by mutableIntStateOf(0)
     var tick by mutableIntStateOf(0)
+    /** El último mensaje de estado es un error. */
+    var error by mutableStateOf(false)
+    /** Cuadro al que se está enviando ahora mismo. */
+    var activeFrame by mutableStateOf<String?>(null)
+    /** Tarea en curso, para poder cancelarla. */
+    var job: Job? = null
 }
 
 @Composable
@@ -233,18 +261,33 @@ fun WallScreen(
     var sheetFrameId by remember { mutableStateOf<String?>(null) }
     var scheduleScene by remember { mutableStateOf<Scene?>(null) }
 
+    val keyboard = LocalSoftwareKeyboardController.current
+    val haptic = LocalHapticFeedback.current
+    var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+
     // Lanza una tarea larga en el ámbito de la app; una sola a la vez.
     val launchTask: (suspend () -> Unit) -> Unit = { block ->
-        if (!Wall.busy) {
+        if (Wall.busy) {
+            Wall.status = "Hay una tarea en curso. Espera a que termine o pulsa Cancelar."
+        } else {
             Wall.busy = true
-            scope.launch {
+            Wall.error = false
+            Wall.job = scope.launch {
                 try {
                     block()
+                } catch (e: CancellationException) {
+                    Wall.status = "Cancelado."
+                    throw e
                 } catch (e: Exception) {
-                    Wall.status = "Error: ${e.message}"
+                    Wall.error = true
+                    Wall.status = "Error: ${(e.message ?: "desconocido").take(220)}"
+                    Store.log(ctx, "Error: ${e.message}")
+                } finally {
+                    // Siempre se libera, también si la tarea se cancela o la pantalla se recrea.
+                    Wall.busy = false
+                    Wall.activeFrame = null
+                    gallery = Gallery.list(ctx)
                 }
-                Wall.busy = false
-                gallery = Gallery.list(ctx)
             }
         }
     }
@@ -264,6 +307,7 @@ fun WallScreen(
 
     val submit: (String) -> Unit = { spoken ->
         if (spoken.isNotBlank()) {
+            keyboard?.hide()
             launchTask {
                 val scene = Scenes.match(ctx, spoken)
                 if (scene != null) {
@@ -297,8 +341,33 @@ fun WallScreen(
                 val p = Wall.pending[f.id]
                 if (p != null) list.add(Pair(f, p))
             }
-            val result = Assistant.send(ctx, list) { Wall.status = it }
+            val result = Assistant.send(ctx, list, { Wall.activeFrame = it }) { Wall.status = it }
             Wall.pending = Wall.pending - result.second.toSet()
+            Wall.error = result.second.size < list.size
+            Wall.status = result.first
+            reload()
+        }
+    }
+
+    val sendOne: (Frame) -> Unit = { frame ->
+        launchTask {
+            val p = Wall.pending[frame.id]
+            if (p != null) {
+                val result = Assistant.send(ctx, listOf(Pair(frame, p)), { Wall.activeFrame = it }) { Wall.status = it }
+                Wall.pending = Wall.pending - result.second.toSet()
+                Wall.error = result.second.isEmpty()
+                Wall.status = result.first
+                reload()
+            }
+        }
+    }
+
+    val applyScene: (Scene) -> Unit = { scene ->
+        launchTask {
+            Wall.status = "Aplicando la escena «${scene.name}»…"
+            val list = Assistant.scenePendings(config, scene)
+            val result = Assistant.send(ctx, list, { Wall.activeFrame = it }) { Wall.status = it }
+            Wall.error = result.second.size < list.size
             Wall.status = result.first
             reload()
         }
@@ -342,7 +411,14 @@ fun WallScreen(
                         Wall.text, { Wall.text = it },
                         placeholder = { Text("¿Qué pongo en los cuadros?") },
                         modifier = Modifier.weight(1f),
-                        maxLines = 3,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = { submit(Wall.text) }),
+                        trailingIcon = {
+                            if (Wall.text.isNotEmpty()) {
+                                TextButton(onClick = { Wall.text = "" }) { Text("✕") }
+                            }
+                        },
                     )
                     Button(enabled = !Wall.busy && Wall.text.isNotBlank(), onClick = { submit(Wall.text) }) {
                         Text("➤")
@@ -366,6 +442,14 @@ fun WallScreen(
                     }
                 }
 
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Cuadros Vivos", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = onSettings) { Text("⚙", fontSize = 22.sp) }
+                }
+
                 // La pared: cada cuadro con lo que muestra o lo que tiene pendiente.
                 Row(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(12.dp),
@@ -383,19 +467,14 @@ fun WallScreen(
                             tileHeight = tileHeight,
                             pending = Wall.pending[frame.id],
                             highlighted = hovered,
+                            active = Wall.activeFrame == frame.id,
                             tick = Wall.tick,
                             onBounds = { frameBounds[frame.id] = it },
                             onTap = { sheetFrameId = frame.id },
                         )
                     }
-                    TextButton(onClick = onSettings) { Text("⚙", fontSize = 24.sp) }
                 }
-                if (config.frames.isEmpty()) {
-                    Text(
-                        "Todavía no hay cuadros. Entra en ⚙ → Cuadros → Detectar cuadros.",
-                        Modifier.padding(horizontal = 16.dp),
-                    )
-                }
+                SetupCard(config, onSettings)
 
                 if (Wall.pending.isNotEmpty()) {
                     Row(
@@ -408,17 +487,34 @@ fun WallScreen(
                         TextButton(enabled = !Wall.busy, onClick = { Wall.pending = emptyMap() }) { Text("Limpiar") }
                     }
                 }
-                if (Wall.status.isNotBlank()) {
-                    Text(
-                        Wall.status,
-                        Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
+                if (Wall.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+                if (Wall.status.isNotBlank() || Wall.busy) {
+                    Row(
+                        Modifier.padding(start = 16.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            Wall.status,
+                            modifier = Modifier.weight(1f).padding(vertical = 4.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (Wall.error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (Wall.busy) {
+                            TextButton(onClick = {
+                                Wall.status = "Cancelando…"
+                                Wall.job?.cancel()
+                            }) { Text("Cancelar") }
+                        }
+                    }
                 }
 
                 // La bandeja: de aquí se arrastra a los cuadros.
                 Row(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val names = listOf("Resultados", "Biblioteca", "Escenas")
+                    val names = listOf(
+                        if (Wall.results.isEmpty()) "Resultados" else "Resultados (${Wall.results.size})",
+                        "Biblioteca",
+                        "Escenas",
+                    )
                     names.forEachIndexed { i, name ->
                         if (Wall.segment == i) {
                             Button(onClick = {}) { Text(name) }
@@ -432,7 +528,18 @@ fun WallScreen(
                     }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
+                    // Qué imágenes de la bandeja están ya puestas en algún cuadro.
+                    val used = HashMap<String, String>()
+                    for (f in config.frames) {
+                        val p = Wall.pending[f.id]
+                        if (p != null) {
+                            val before = used[p.item.id]
+                            val name = f.name.ifBlank { "cuadro" }
+                            used[p.item.id] = if (before == null) name else "$before, $name"
+                        }
+                    }
                     val onDragStart: (TrayItem, Offset) -> Unit = { item, pos ->
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         dragItem = item
                         dragPos = pos
                     }
@@ -448,18 +555,20 @@ fun WallScreen(
                         0 -> TrayGrid(
                             Wall.results,
                             "Pide algo abajo, por voz o escrito: «un póster de Star Wars en el cuadro izquierda», «genera un bosque nevado para cada cuadro».",
-                            onOpen, onDragStart, onDrag, onDragEnd,
+                            used, onOpen, onDragStart, onDrag, onDragEnd,
                         )
                         1 -> TrayGrid(
                             gallery.take(60).map { g ->
                                 TrayItem(id = g.file.path, thumb = g.file, full = g.file, candidate = null, label = g.label)
                             },
                             "Aquí quedan las imágenes generadas y las que envíes a un cuadro.",
-                            onOpen, onDragStart, onDrag, onDragEnd,
+                            used, onOpen, onDragStart, onDrag, onDragEnd,
                         )
                         else -> SceneList(
                             scenes = scenes,
                             schedules = schedules,
+                            busy = Wall.busy,
+                            onApply = applyScene,
                             onSchedule = { scene -> scheduleScene = scene },
                             onLoad = { scene ->
                                 val loaded = Assistant.scenePendings(config, scene)
@@ -467,9 +576,11 @@ fun WallScreen(
                                 Wall.status = "Escena «${scene.name}» cargada en la pared. Pulsa Enviar."
                             },
                             onDelete = { scene ->
-                                Scenes.delete(ctx, scene.id)
-                                schedules = Schedules.remove(ctx, scene.id)
-                                scenes = Scenes.list(ctx)
+                                confirm = Pair("¿Borrar la escena «${scene.name}»?") {
+                                    Scenes.delete(ctx, scene.id)
+                                    schedules = Schedules.remove(ctx, scene.id)
+                                    scenes = Scenes.list(ctx)
+                                }
                             },
                         )
                     }
@@ -525,6 +636,21 @@ fun WallScreen(
         )
     }
 
+    val asking = confirm
+    if (asking != null) {
+        AlertDialog(
+            onDismissRequest = { confirm = null },
+            text = { Text(asking.first) },
+            confirmButton = {
+                TextButton(onClick = {
+                    asking.second()
+                    confirm = null
+                }) { Text("Borrar") }
+            },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancelar") } },
+        )
+    }
+
     val sheetFrame = config.frames.firstOrNull { it.id == sheetFrameId }
     if (sheetFrame != null) {
         FrameSheet(
@@ -539,6 +665,10 @@ fun WallScreen(
                 sheetFrameId = null
             },
             onRemove = { Wall.pending = Wall.pending - sheetFrame.id },
+            onSendNow = {
+                sheetFrameId = null
+                sendOne(sheetFrame)
+            },
             onProbe = {
                 launchTask {
                     Wall.status = "Despertando y comprobando ${sheetFrame.name}… (hasta un minuto)"
@@ -642,17 +772,18 @@ fun FrameTile(
     tileHeight: Dp,
     pending: Pending?,
     highlighted: Boolean,
+    active: Boolean,
     tick: Int,
     onBounds: (Rect) -> Unit,
     onTap: () -> Unit,
 ) {
     val aspect = frame.targetWidth / frame.targetHeight.toFloat()
     val borderColor = when {
-        highlighted -> MaterialTheme.colorScheme.primary
+        highlighted || active -> MaterialTheme.colorScheme.primary
         pending != null -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.outline
     }
-    val borderWidth = if (highlighted) 4.dp else if (pending != null) 3.dp else 1.dp
+    val borderWidth = if (highlighted || active) 4.dp else if (pending != null) 3.dp else 1.dp
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             Modifier
@@ -685,6 +816,7 @@ fun FrameTile(
         val noBle = frame.bleMac.isBlank()
         val lowBattery = frame.battery in 0..20
         val sub = when {
+            active -> "enviando…"
             pending != null -> "pendiente"
             noBle -> "sin Bluetooth"
             lowBattery -> "batería baja ${frame.battery}%"
@@ -705,6 +837,7 @@ fun FrameTile(
 fun TrayGrid(
     list: List<TrayItem>,
     emptyText: String,
+    used: Map<String, String>,
     onTap: (TrayItem) -> Unit,
     onDragStart: (TrayItem, Offset) -> Unit,
     onDrag: (Offset) -> Unit,
@@ -726,7 +859,7 @@ fun TrayGrid(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(list, key = { it.id }) { item ->
-                    TrayThumb(item, onTap, onDragStart, onDrag, onDragEnd)
+                    TrayThumb(item, used[item.id], onTap, onDragStart, onDrag, onDragEnd)
                 }
             }
         }
@@ -736,6 +869,7 @@ fun TrayGrid(
 @Composable
 fun TrayThumb(
     item: TrayItem,
+    usedBy: String?,
     onTap: (TrayItem) -> Unit,
     onDragStart: (TrayItem, Offset) -> Unit,
     onDrag: (Offset) -> Unit,
@@ -770,6 +904,31 @@ fun TrayThumb(
                 modifier = Modifier.fillMaxSize().alpha(if (item.ok) 1f else 0.45f),
             )
         }
+        // Resolución real del resultado: lo que más importa para un cuadro de 28".
+        val candidate = item.candidate
+        if (candidate != null) {
+            Text(
+                "${candidate.width}×${candidate.height}",
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                color = Color.White,
+                style = MaterialTheme.typography.labelSmall,
+            )
+        }
+        if (usedBy != null) {
+            Text(
+                "✓ $usedBy",
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .background(MaterialTheme.colorScheme.tertiary)
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                color = MaterialTheme.colorScheme.onTertiary,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -777,6 +936,8 @@ fun TrayThumb(
 fun SceneList(
     scenes: List<Scene>,
     schedules: List<Schedule>,
+    busy: Boolean,
+    onApply: (Scene) -> Unit,
     onLoad: (Scene) -> Unit,
     onSchedule: (Scene) -> Unit,
     onDelete: (Scene) -> Unit,
@@ -813,7 +974,10 @@ fun SceneList(
                             Text("⏰ ${schedule.label}", style = MaterialTheme.typography.labelSmall)
                         }
                         Row {
-                            TextButton(onClick = { onLoad(scene) }) { Text("Cargar") }
+                            Button(enabled = !busy, onClick = { onApply(scene) }) { Text("Aplicar") }
+                            TextButton(onClick = { onLoad(scene) }) { Text("Ver en pared") }
+                        }
+                        Row {
                             TextButton(onClick = { onSchedule(scene) }) { Text("Programar") }
                             TextButton(onClick = { onDelete(scene) }) { Text("Borrar") }
                         }
@@ -961,6 +1125,7 @@ fun FrameSheet(
     onUse: (TrayItem) -> Unit,
     onAdjust: () -> Unit,
     onRemove: () -> Unit,
+    onSendNow: () -> Unit,
     onProbe: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -1028,6 +1193,11 @@ fun FrameSheet(
                         if (pending != null) {
                             TextButton(onClick = onAdjust) { Text("Encuadrar") }
                             TextButton(onClick = onRemove) { Text("Quitar") }
+                        }
+                    }
+                    if (pending != null) {
+                        Button(enabled = !busy, onClick = onSendNow, modifier = Modifier.fillMaxWidth()) {
+                            Text("Enviar ahora a este cuadro")
                         }
                     }
                 } else {
@@ -1121,4 +1291,25 @@ fun ScheduleDialog(
             }
         },
     )
+}
+
+/** Lo que falta por configurar, a la vista en la pared hasta que esté resuelto. */
+@Composable
+fun SetupCard(config: Config, onSettings: () -> Unit) {
+    val missing = ArrayList<String>()
+    if (config.frames.isEmpty()) missing.add("Dar de alta los cuadros: ⚙ → Cuadros → Detectar cuadros.")
+    if (config.geminiKey.isBlank()) missing.add("Clave de Gemini, para entender lo que pides y generar imágenes.")
+    if (config.serperKey.isBlank() && config.braveKey.isBlank()) missing.add("Clave de Serper, para buscar imágenes en internet.")
+    val noBle = config.frames.filter { it.bleMac.isBlank() }
+    if (noBle.isNotEmpty()) {
+        missing.add("Sin Bluetooth: ${noBle.joinToString(", ") { it.name.ifBlank { "cuadro" } }}. Se aprende solo la primera vez que se despierta.")
+    }
+    if (missing.isEmpty()) return
+    Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Para terminar de configurar", style = MaterialTheme.typography.titleSmall)
+            for (line in missing) Text("• $line", style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = onSettings) { Text("Abrir configuración") }
+        }
+    }
 }

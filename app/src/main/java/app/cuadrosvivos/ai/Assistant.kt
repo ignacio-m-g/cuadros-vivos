@@ -235,12 +235,14 @@ object Assistant {
     suspend fun send(
         ctx: Context,
         list: List<Pair<Frame, Pending>>,
+        onFrame: (String?) -> Unit = {},
         progress: (String) -> Unit,
     ): Pair<String, List<String>> {
         val sent = ArrayList<String>()
         for (pair in list) {
             val frame = pair.first
             val p = pair.second
+            onFrame(frame.id)
             progress("Enviando a ${frame.name}… (si está dormido, despertarlo puede tardar un minuto)")
             val jpeg = withContext(Dispatchers.Default) {
                 val bitmap = Renderer.fit(p.file, frame.targetWidth, frame.targetHeight, p.cx, p.cy, p.zoom)
@@ -259,6 +261,7 @@ object Assistant {
                 if (!path.contains("/scenes/") && !path.contains("/history/")) Gallery.addCopy(ctx, p.file, p.item.label)
             }
         }
+        onFrame(null)
         val failed = list.size - sent.size
         val message = if (failed == 0) {
             "Enviadas ${sent.size}. El cuadro tarda en torno a medio minuto en repintar."

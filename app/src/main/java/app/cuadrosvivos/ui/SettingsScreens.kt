@@ -76,6 +76,7 @@ import java.util.UUID
 @Composable
 fun FramesTab(ctx: Context, config: Config, change: ((Config) -> Config) -> Unit, reload: () -> Unit) {
     val scope = rememberCoroutineScope()
+    var removing by remember { mutableStateOf<Frame?>(null) }
     var editing by remember { mutableStateOf<Frame?>(null) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
@@ -153,13 +154,27 @@ fun FramesTab(ctx: Context, config: Config, change: ((Config) -> Config) -> Unit
                             Text("Probar")
                         }
                         TextButton(onClick = { editing = frame }) { Text("Editar") }
-                        TextButton(onClick = {
-                            change { c -> c.copy(frames = c.frames.filter { it.id != frame.id }) }
-                        }) { Text("Quitar") }
+                        TextButton(onClick = { removing = frame }) { Text("Quitar") }
                     }
                 }
             }
         }
+    }
+
+    val toRemove = removing
+    if (toRemove != null) {
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            title = { Text("¿Quitar «${toRemove.name.ifBlank { "cuadro" }}»?") },
+            text = { Text("Se borra de esta app, no del cuadro. Puedes volver a detectarlo cuando quieras.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    change { c -> c.copy(frames = c.frames.filter { it.id != toRemove.id }) }
+                    removing = null
+                }) { Text("Quitar") }
+            },
+            dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancelar") } },
+        )
     }
 
     val current = editing
