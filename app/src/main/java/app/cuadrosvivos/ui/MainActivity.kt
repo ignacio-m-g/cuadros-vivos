@@ -48,12 +48,22 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -81,8 +91,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -149,14 +162,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         Scheduler.ensure(applicationContext)
         setContent {
-            val context = LocalContext.current
-            val dark = isSystemInDarkTheme()
-            val scheme = if (Build.VERSION.SDK_INT >= 31) {
-                if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-            } else {
-                if (dark) darkColorScheme() else lightColorScheme()
-            }
-            MaterialTheme(colorScheme = scheme) {
+            AppTheme {
                 Root()
             }
         }
@@ -419,12 +425,13 @@ fun WallScreen(
                 Row(
                     Modifier
                         .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
                         .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    TextButton(enabled = !Wall.busy, onClick = {
+                    FilledTonalIconButton(enabled = !Wall.busy, onClick = {
                         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-ES")
@@ -434,26 +441,28 @@ fun WallScreen(
                         } catch (e: Exception) {
                             Wall.status = "Este móvil no tiene reconocimiento de voz disponible"
                         }
-                    }, modifier = Modifier.semantics { contentDescription = "Dictar la petición" }) { Text("🎤", fontSize = 22.sp) }
+                    }) { Icon(Icons.Filled.Mic, contentDescription = "Dictar la petición") }
                     OutlinedTextField(
                         Wall.text, { Wall.text = it },
                         placeholder = { Text("¿Qué pongo en los cuadros?") },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
+                        shape = RoundedCornerShape(28.dp),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(onSend = { submit(Wall.text) }),
                         trailingIcon = {
                             if (Wall.text.isNotEmpty()) {
-                                TextButton(onClick = { Wall.text = "" }) { Text("✕") }
+                                IconButton(onClick = { Wall.text = "" }) {
+                                    Icon(Icons.Filled.Close, contentDescription = "Borrar el texto")
+                                }
                             }
                         },
                     )
-                    Button(
+                    FilledIconButton(
                         enabled = !Wall.busy && Wall.text.isNotBlank(),
                         onClick = { submit(Wall.text) },
-                        modifier = Modifier.semantics { contentDescription = "Enviar la petición" },
                     ) {
-                        Text("➤")
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Enviar la petición")
                     }
                 }
             },
@@ -475,19 +484,32 @@ fun WallScreen(
                 }
 
                 Row(
-                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
+                    Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Cuadros Vivos", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = onSettings, modifier = Modifier.semantics { contentDescription = "Configuración" }) {
-                        Text("⚙", fontSize = 22.sp)
+                    Text("Cuadros Vivos", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    IconButton(onClick = onSettings) {
+                        Icon(Icons.Outlined.Settings, contentDescription = "Configuración")
                     }
                 }
 
                 // La pared: cada cuadro con lo que muestra o lo que tiene pendiente.
                 Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    Modifier
+                        .padding(horizontal = 12.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    MaterialTheme.colorScheme.surfaceContainerLow,
+                                ),
+                            ),
+                        )
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 18.dp, vertical = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.Bottom,
                 ) {
                     val tallest = max(1, config.frames.maxOfOrNull { it.targetHeight } ?: 1)
@@ -543,22 +565,35 @@ fun WallScreen(
                 }
 
                 // La bandeja: de aquí se arrastra a los cuadros.
-                Row(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    Modifier
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
                     val names = listOf(
                         if (Wall.results.isEmpty()) "Resultados" else "Resultados (${Wall.results.size})",
                         "Biblioteca",
                         "Escenas",
                     )
                     names.forEachIndexed { i, name ->
-                        if (Wall.segment == i) {
-                            Button(onClick = {}) { Text(name) }
-                        } else {
-                            TextButton(onClick = {
-                                Wall.segment = i
-                                if (i == 1) gallery = Gallery.list(ctx)
-                                if (i == 2) scenes = Scenes.list(ctx)
-                            }) { Text(name) }
-                        }
+                        val chosen = Wall.segment == i
+                        Text(
+                            name,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(if (chosen) MaterialTheme.colorScheme.primary else Color.Transparent)
+                                .clickable {
+                                    Wall.segment = i
+                                    if (i == 1) gallery = Gallery.list(ctx)
+                                    if (i == 2) scenes = Scenes.list(ctx)
+                                }
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            color = if (chosen) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelLarge,
+                        )
                     }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -700,9 +735,31 @@ fun WallScreen(
     val opened = openItem
     if (opened != null) {
         val openedFile = opened.full
+        val pair = Assistant.splitPair(config, emptyList())
         ItemDialog(
             item = opened,
             frames = config.frames,
+            splitLabel = if (pair != null) "${pair.first.name.ifBlank { "cuadro" }} y ${pair.second.name.ifBlank { "cuadro" }}" else null,
+            onSplit = { withGap ->
+                openItem = null
+                if (pair != null) {
+                    launchTask {
+                        Wall.status = "Preparando la imagen para repartirla…"
+                        val file = Assistant.ensureFull(ctx, opened, pair.first)
+                        val parts = if (file != null) Assistant.splitPendings(config, opened, file, pair.first, pair.second, withGap) else null
+                        if (file == null) {
+                            Wall.error = true
+                            Wall.status = "No se pudo descargar esa imagen; prueba con otra."
+                        } else if (parts == null) {
+                            Wall.error = true
+                            Wall.status = "Esa imagen no es lo bastante apaisada para repartirla entre dos cuadros."
+                        } else {
+                            Wall.pending = Wall.pending + parts
+                            Wall.status = "Repartida entre ${pair.first.name} y ${pair.second.name}. Toca un cuadro para ajustar su mitad y pulsa Enviar."
+                        }
+                    }
+                }
+            },
             canDelete = openedFile != null && Gallery.contains(ctx, openedFile),
             onAssign = { frame ->
                 openItem = null
@@ -863,7 +920,7 @@ fun FrameTile(
     val borderColor = when {
         highlighted || active -> MaterialTheme.colorScheme.primary
         pending != null -> MaterialTheme.colorScheme.tertiary
-        else -> MaterialTheme.colorScheme.outline
+        else -> Color(0xFF4A4037)
     }
     val borderWidth = if (highlighted || active) 4.dp else if (pending != null) 3.dp else 1.dp
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -871,8 +928,11 @@ fun FrameTile(
             Modifier
                 .height(tileHeight)
                 .aspectRatio(aspect, matchHeightConstraintsFirst = true)
+                .shadow(10.dp, RoundedCornerShape(3.dp))
+                .background(Color(0xFF2B241E))
+                .border(borderWidth, borderColor, RoundedCornerShape(3.dp))
+                .padding(5.dp)
                 .background(Color.White)
-                .border(borderWidth, borderColor)
                 .onGloballyPositioned { onBounds(it.boundsInRoot()) }
                 .semantics {
                     contentDescription = "Cuadro ${frame.name}" + if (pending != null) ", con imagen pendiente de enviar" else ""
@@ -897,7 +957,11 @@ fun FrameTile(
                 }
             }
         }
-        Text(frame.name.ifBlank { "Cuadro" }, style = MaterialTheme.typography.labelMedium)
+        Text(
+            frame.name.ifBlank { "Cuadro" },
+            modifier = Modifier.padding(top = 8.dp),
+            style = MaterialTheme.typography.labelLarge,
+        )
         val noBle = frame.bleMac.isBlank()
         val lowBattery = frame.battery in 0..20
         val sub = when {
@@ -968,8 +1032,13 @@ fun TrayThumb(
     Box(
         Modifier
             .aspectRatio(0.706f)
+            .clip(RoundedCornerShape(12.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .border(if (selected) 4.dp else 0.dp, if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
+            .border(
+                if (selected) 4.dp else 0.dp,
+                if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                RoundedCornerShape(12.dp),
+            )
             .onGloballyPositioned { origin = it.positionInRoot() }
             .pointerInput(item.id) {
                 detectDragGesturesAfterLongPress(
@@ -999,8 +1068,10 @@ fun TrayThumb(
                 "${candidate.width}×${candidate.height}",
                 modifier = Modifier
                     .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(50))
                     .background(Color.Black.copy(alpha = 0.6f))
-                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
                 color = Color.White,
                 style = MaterialTheme.typography.labelSmall,
             )
@@ -1010,8 +1081,10 @@ fun TrayThumb(
                 "✓ $usedBy",
                 modifier = Modifier
                     .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(50))
                     .background(MaterialTheme.colorScheme.tertiary)
-                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
                 color = MaterialTheme.colorScheme.onTertiary,
                 style = MaterialTheme.typography.labelSmall,
                 maxLines = 1,
@@ -1080,6 +1153,8 @@ fun SceneList(
 fun ItemDialog(
     item: TrayItem,
     frames: List<Frame>,
+    splitLabel: String?,
+    onSplit: (Boolean) -> Unit,
     canDelete: Boolean,
     onAssign: (Frame) -> Unit,
     onDelete: () -> Unit,
@@ -1105,6 +1180,19 @@ fun ItemDialog(
                 for (frame in frames) {
                     OutlinedButton(onClick = { onAssign(frame) }, modifier = Modifier.fillMaxWidth()) {
                         Text("Poner en ${frame.name.ifBlank { "cuadro" }}")
+                    }
+                }
+                if (splitLabel != null) {
+                    Text(
+                        "Repartir entre $splitLabel (para imágenes apaisadas)",
+                        modifier = Modifier.padding(top = 6.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    OutlinedButton(onClick = { onSplit(true) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Como una ventana (respeta el hueco)")
+                    }
+                    OutlinedButton(onClick = { onSplit(false) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Dos mitades seguidas")
                     }
                 }
             }
@@ -1402,11 +1490,21 @@ fun SetupCard(config: Config, onSettings: () -> Unit) {
         missing.add("Sin Bluetooth: ${noBle.joinToString(", ") { it.name.ifBlank { "cuadro" } }}. Se aprende solo la primera vez que se despierta.")
     }
     if (missing.isEmpty()) return
-    Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Para terminar de configurar", style = MaterialTheme.typography.titleSmall)
-            for (line in missing) Text("• $line", style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = onSettings) { Text("Abrir configuración") }
+    Row(
+        Modifier
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.secondaryContainer)
+            .clickable { onSettings() }
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            for (line in missing) {
+                Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+            }
         }
+        Text("Configurar", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
     }
 }

@@ -16,6 +16,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import kotlin.math.max
 
 /**
  * Imagen disponible en la bandeja. thumb: miniatura para mostrar; full: fichero completo si ya
@@ -125,7 +126,9 @@ object Assistant {
             throw IOException("Falta la clave de un buscador en Ajustes (Serper tiene prueba gratuita)")
         }
         progress("Buscando «${order.query}»…")
-        val tall = first.targetHeight >= first.targetWidth
+        // Si la imagen se va a repartir entre dos cuadros, se busca apaisada y del doble de ancho.
+        val tall = !order.split && first.targetHeight >= first.targetWidth
+        val rankW = if (order.split) first.targetWidth * 2 else first.targetWidth
         var found: List<Candidate>
         if (cfg.serperKey.isNotBlank()) {
             // Primero solo imágenes grandes y de la orientación del cuadro; si hay pocas, se amplía.
@@ -134,13 +137,13 @@ object Assistant {
             } catch (e: Exception) {
                 emptyList()
             }
-            if (ImageSearch.rank(found, first.targetWidth, first.targetHeight).size < 8) {
+            if (ImageSearch.rank(found, rankW, first.targetHeight).size < 8) {
                 found = found + ImageSearch.searchSerper(cfg.serperKey, order.query, false, tall)
             }
         } else {
             found = ImageSearch.searchBrave(cfg.braveKey, order.query)
         }
-        val ranked = ImageSearch.rank(found, first.targetWidth, first.targetHeight).take(12)
+        val ranked = ImageSearch.rank(found, rankW, first.targetHeight).take(12)
         Store.log(ctx, "Búsqueda «${order.query}»: ${found.size} resultados, ${ranked.size} con resolución suficiente")
         if (ranked.isEmpty()) throw IOException("Sin resultados con resolución suficiente")
 
@@ -224,6 +227,59 @@ object Assistant {
         }
     }
 
+    /**
+     * Dos cuadros del mismo tamaño entre los que repartir una imagen: los dos primeros de
+     * "preferred" si coinciden; si no, la pareja de mayor tamaño que haya dada de alta.
+     * El primero es el de la izquierda (orden en que aparecen en la pared).
+     */
+    fun splitPair(cfg: Config, preferred: List<Frame>): Pair<Frame, Frame>? {
+        if (preferred.size >= 2 &&
+            preferred[0].targetWidth == preferred[1].targetWidth &&
+            preferred[0].targetHeight == preferred[1].targetHeight
+        ) {
+            return Pair(preferred[0], preferred[1])
+        }
+        val group = cfg.frames.groupBy { Pair(it.targetWidth, it.targetHeight) }.values
+            .filter { it.size >= 2 }
+            .maxByOrNull { it[0].targetHeight }
+            ?: return null
+        return Pair(group[0], group[1])
+    }
+
+    /**
+     * Encuadres para repartir una imagen apaisada entre dos cuadros contiguos. Con withGap se
+     * oculta la franja que caería en el hueco entre ambos, como si fueran dos hojas de una
+     * ventana; sin él, cada cuadro muestra una mitad pegada a la otra. Devuelve null si la
+     * imagen no es lo bastante apaisada.
+     */
+    fun splitPendings(
+        cfg: Config,
+        item: TrayItem,
+        file: File,
+        left: Frame,
+        right: Frame,
+        withGap: Boolean,
+    ): Map<String, Pending>? {
+        val size = Renderer.bounds(file) ?: return null
+        val frameAspect = left.targetWidth / left.targetHeight.toFloat()
+        val imageAspect = size.first / size.second.toFloat()
+        if (imageAspect < frameAspect * 1.15f) return null
+
+        // Hueco en anchos de imagen del cuadro (131 ppp en el panel de 28,5").
+        val widthCm = left.targetWidth / 131f * 2.54f
+        val gap = if (withGap) (cfg.gapCm / widthCm).coerceIn(0f, 1.5f) else 0f
+        val combinedAspect = (2f + gap) * frameAspect
+        val zoom = max(1f, combinedAspect / imageAspect)
+        val part = (frameAspect / imageAspect) / zoom
+        val span = ((2f + gap) * part).coerceAtMost(1f)
+        val center = item.cx.coerceIn(span / 2f, 1f - span / 2f)
+        val ready = item.copy(full = file)
+        val out = LinkedHashMap<String, Pending>()
+        out[left.id] = Pending(ready, file, center - span / 2f + part / 2f, item.cy, zoom)
+        out[right.id] = Pending(ready, file, center + span / 2f - part / 2f, item.cy, zoom)
+        return out
+    }
+
     /** Reparte las mejores imágenes entre los cuadros que pedía la orden, una distinta por cuadro. */
     suspend fun autoAssign(
         ctx: Context,
@@ -234,6 +290,17 @@ object Assistant {
         val cfg = Store.load(ctx)
         val out = LinkedHashMap<String, Pending>()
         val pool = items.filter { it.ok }.ifEmpty { items }
+        if (order.split) {
+            val pair = splitPair(cfg, targets(cfg, order))
+            if (pair != null) {
+                for (item in pool) {
+                    progress("Preparando la imagen para repartirla…")
+                    val file = ensureFull(ctx, item, pair.first) ?: continue
+                    val parts = splitPendings(cfg, item, file, pair.first, pair.second, true)
+                    if (parts != null) return parts
+                }
+            }
+        }
         var index = 0
         for (frame in targets(cfg, order)) {
             var file: File? = null

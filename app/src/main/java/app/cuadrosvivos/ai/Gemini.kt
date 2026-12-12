@@ -17,6 +17,8 @@ data class Order(
     val query: String,
     val prompt: String,
     val frames: List<Int>,
+    /** Repartir una sola imagen apaisada entre dos cuadros contiguos. */
+    val split: Boolean = false,
 )
 
 /** Veredicto del revisor sobre una candidata: si sirve como cuadro, nota y punto de interés. */
@@ -133,6 +135,7 @@ Devuelve solo un objeto JSON con estos campos:
 - "query": para "search", consulta de búsqueda de imágenes corta y eficaz: nombre exacto de la obra más un término que lleve a la ilustración limpia y en alta resolución (official poster, key art, artwork, textless poster, 4k wallpaper). No añadas palabras como box, juego de mesa o producto. Cadena vacía para "generate".
 - "prompt": para "generate", descripción detallada en inglés de la imagen, en composición vertical, incluyendo cualquier texto que deba aparecer escrito tal cual. Cadena vacía para "search".
 - "frames": lista de índices de los cuadros destino. Si no se indica ninguno, o se dice "cada cuadro" o "los cuadros", incluye todos.
+- "split": true solo si piden repartir, dividir, partir o extender UNA misma imagen apaisada o panorámica entre dos cuadros que están uno junto a otro. En ese caso la "query" o el "prompt" deben pedir una imagen horizontal y panorámica (wide panoramic landscape). false en cualquier otro caso.
 
 Orden del usuario: $spoken
         """.trimIndent()
@@ -165,7 +168,7 @@ Orden del usuario: $spoken
         val mode = if (json.optString("mode") == "generate") "generate" else "search"
         val query = json.optString("query").ifBlank { spoken }
         val prompt = json.optString("prompt").ifBlank { spoken }
-        return Order(mode, query, prompt, indexes)
+        return Order(mode, query, prompt, indexes, json.optBoolean("split", false))
     }
 
     /**
@@ -257,7 +260,8 @@ Devuelve solo un array JSON con un objeto por imagen, con estos campos:
         for (n in noise) query = query.replace(n, " ")
         query = query.replace(Regex("\\s+"), " ").trim()
         if (query.isBlank()) query = spoken
-        return Order(mode, query, spoken, indexes)
+        val splitWords = listOf("repart", "panor", "dividid", "divide", "partida en dos", "entre los dos", "a lo ancho")
+        return Order(mode, query, spoken, indexes, splitWords.any { text.contains(it) })
     }
 
     /**

@@ -263,6 +263,7 @@ fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
     var textModel by remember { mutableStateOf(config.textModel) }
     var imageModel by remember { mutableStateOf(config.imageModel) }
     var variants by remember { mutableStateOf(config.variants.toString()) }
+    var gap by remember { mutableStateOf(config.gapCm.toString()) }
     var note by remember { mutableStateOf("") }
 
     // Se guarda al salir de la pantalla, aunque no se pulse "Guardar".
@@ -271,6 +272,7 @@ fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
             change {
                 it.copy(
                     variants = (variants.trim().toIntOrNull() ?: 1).coerceIn(1, 3),
+                    gapCm = (gap.trim().replace(',', '.').toFloatOrNull() ?: 23f).coerceIn(0f, 100f),
                     geminiKey = gemini.trim(),
                     braveKey = brave.trim(),
                     serperKey = serper.trim(),
@@ -315,6 +317,11 @@ fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
             label = { Text("Modelo de imagen") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
+            gap, { gap = it },
+            label = { Text("Separación entre las imágenes de dos cuadros contiguos (cm)") },
+            singleLine = true, modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
             variants, { variants = it },
             label = { Text("Variantes por cuadro al generar (1 a 3; multiplica el coste)") },
             singleLine = true, modifier = Modifier.fillMaxWidth(),
@@ -323,6 +330,7 @@ fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
             change {
                 it.copy(
                     variants = (variants.trim().toIntOrNull() ?: 1).coerceIn(1, 3),
+                    gapCm = (gap.trim().replace(',', '.').toFloatOrNull() ?: 23f).coerceIn(0f, 100f),
                     geminiKey = gemini.trim(),
                     braveKey = brave.trim(),
                     serperKey = serper.trim(),

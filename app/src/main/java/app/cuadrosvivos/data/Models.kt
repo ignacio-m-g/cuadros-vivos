@@ -58,6 +58,8 @@ data class Config(
     val imageModel: String = "gemini-3.1-flash-image",
     /** Cuántas imágenes se generan por cuadro para elegir (1 a 3). */
     val variants: Int = 1,
+    /** Distancia en cm entre las zonas de imagen de dos cuadros colgados uno junto a otro. */
+    val gapCm: Float = 23f,
 ) {
     fun toJson(): JSONObject {
         val arr = JSONArray()
@@ -70,6 +72,7 @@ data class Config(
         o.put("textModel", textModel)
         o.put("imageModel", imageModel)
         o.put("variants", variants)
+        o.put("gapCm", gapCm.toDouble())
         return o
     }
 
@@ -89,6 +92,7 @@ data class Config(
                 textModel = o.optString("textModel", defaults.textModel).ifBlank { defaults.textModel },
                 imageModel = o.optString("imageModel", defaults.imageModel).ifBlank { defaults.imageModel },
                 variants = o.optInt("variants", 1).coerceIn(1, 3),
+                gapCm = o.optDouble("gapCm", 23.0).toFloat().coerceIn(0f, 100f),
             )
         }
     }
