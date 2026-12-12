@@ -18,7 +18,7 @@ shot 03-encuadre adjust
 shot 04-reparto split
 shot 05-biblioteca library
 # La búsqueda en la biblioteca con el teclado abierto: los resultados deben seguir a la vista.
-adb shell input tap 400 1255
+adb shell input tap 400 1380
 sleep 2
 adb shell input text panor
 sleep 3
