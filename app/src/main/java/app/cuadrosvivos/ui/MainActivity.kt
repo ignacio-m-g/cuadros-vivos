@@ -221,6 +221,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         Scheduler.ensure(applicationContext)
         handleShared(intent)
+        // Modo demostración para las capturas automáticas; solo en emulador.
+        val demo = intent?.getStringExtra("demo")
+        if (demo != null && Demo.isEmulator()) Demo.apply(applicationContext, demo)
         setContent {
             AppTheme {
                 Root()
@@ -246,6 +249,8 @@ object Wall {
     var job: Job? = null
     /** Descarga en segundo plano de las candidatas a resolución completa. */
     var prefetch: Job? = null
+    /** Pantalla que debe abrirse en el modo demostración de las capturas automáticas. */
+    var demo: String? = null
     /** Imagen recién compartida desde otra app, para abrir su ficha. */
     var incoming by mutableStateOf<TrayItem?>(null)
 }
@@ -255,7 +260,7 @@ fun Root() {
     val ctx = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
     var config by remember { mutableStateOf(Store.load(ctx)) }
-    var showSettings by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(Wall.demo == "settings") }
 
     val change: ((Config) -> Config) -> Unit = { transform ->
         config = Store.update(ctx, transform)
@@ -344,6 +349,14 @@ fun WallScreen(
         if (incoming != null) {
             openItem = incoming
             Wall.incoming = null
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val target = config.frames.firstOrNull { it.id == "demo-l" }?.id
+        when (Wall.demo) {
+            "sheet" -> sheetFrameId = target
+            "adjust", "split" -> adjustFrameId = target
         }
     }
 
