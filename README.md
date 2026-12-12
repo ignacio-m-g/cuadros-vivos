@@ -35,6 +35,27 @@ Versiones: AGP 8.7.3, Kotlin 2.0.21, Gradle 8.9, compileSdk/targetSdk 35, minSdk
 - `data/` configuración y registro
 - `ui/` pantalla única con cuatro pestañas
 
+## Pruebas
+
+Batería de pruebas automáticas en `app/src/androidTest` (paquete `pruebas`). No necesitan ni los
+cuadros ni claves: usan cuadros BLOOMIN8 simulados (la misma API HTTP local) y servicios simulados
+(Gemini, Serper, Brave y el generador gratuito), todo dentro del emulador.
+
+- `LogicaTest`: encuadre, reparto entre dos cuadros, orden de resultados, intérprete local, configuración.
+- `AlmacenTest`: configuración, registro, biblioteca, escenas, programación e historial.
+- `ImagenTest`: composición a la resolución del cuadro, recorte, ajuste de color y orientación de las fotos.
+- `CuadroTest`: API del cuadro, envío en dos fases y rotación.
+- `FlujoTest`: de la petición a los cuadros (interpretar, buscar, revisar, generar, asignar, enviar, escenas, programación…).
+- `InterfazTest`: la app manejada en pantalla (tocar, escribir, deslizar y arrastrar).
+
+Cada compilación las ejecuta en el emulador (`scripts/tests.sh`) y publica el resumen en la rama
+`screens`, en `tests/resumen.txt`, junto a las capturas. En local, con un emulador abierto:
+`./gradlew connectedDebugAndroidTest`.
+
+Solo se puede comprobar con los cuadros delante: el despertar por Bluetooth, la detección en la red
+de casa, que el repintado sea simultáneo, la rotación que hace el propio cuadro y las escenas
+programadas en segundo plano.
+
 ## Pendiente de validar con los cuadros reales
 
 - Despertar BLE (característica f001) y nombre con el que se anuncian por Bluetooth.

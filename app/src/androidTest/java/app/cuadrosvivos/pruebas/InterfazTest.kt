@@ -1,5 +1,6 @@
 package app.cuadrosvivos.pruebas
 
+import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
@@ -10,7 +11,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -27,6 +31,8 @@ import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.printToString
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -67,6 +73,7 @@ class InterfazTest {
     val nombre = TestName()
 
     private var escenario: ActivityScenario<MainActivity>? = null
+    private var abierta: Activity? = null
     private lateinit var nube: FakeCloud
     private lateinit var peq: FakeFrame
     private lateinit var izq: FakeFrame
@@ -89,6 +96,11 @@ class InterfazTest {
         Wall.job?.cancel()
         Wall.prefetch?.cancel()
         escenario?.close()
+        val extra = abierta
+        if (extra != null) {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync { extra.finish() }
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        }
         nube.apagar()
         peq.apagar()
         izq.apagar()
@@ -124,6 +136,25 @@ class InterfazTest {
 
     private fun hayDescripcion(text: String): Boolean {
         return compose.onAllNodesWithContentDescription(text).fetchSemanticsNodes(false).isNotEmpty()
+    }
+
+    /** El elemento con esa descripción está a la vista (no solo existe fuera de la pantalla). */
+    private fun seVe(description: String): Boolean {
+        return try {
+            compose.onNodeWithContentDescription(description).assertIsDisplayed()
+            true
+        } catch (e: AssertionError) {
+            false
+        }
+    }
+
+    private fun tecladoAbierto(): Boolean {
+        var visible = false
+        escenario?.onActivity { activity ->
+            val insets = ViewCompat.getRootWindowInsets(activity.window.decorView)
+            visible = insets != null && insets.isVisible(WindowInsetsCompat.Type.ime())
+        }
+        return visible
     }
 
     private fun esperar(segundos: Int, que: String, condicion: () -> Boolean) {
@@ -269,9 +300,37 @@ class InterfazTest {
         assertNotNull(chosen)
         assertEquals("2160x3060 · Póster de ejemplo KIOTO", chosen!!.item.label)
 
-        compose.onNodeWithText("Cerrar").performClick()
-        esperar(5, "que se cierre la ficha") { !hay("Despertar y comprobar") }
-        compose.onNodeWithText("Enviar (1)").assertIsDisplayed()
+        // Y se envía solo a ese cuadro desde la propia ficha.
+        compose.onNodeWithText("Enviar ahora a este cuadro").assertIsEnabled().performClick()
+        esperar(90, "que termine el envío") { terminado("Enviadas") }
+        assertEquals("Enviadas 1. $enviadasTodas", Wall.status)
+        assertFalse("La ficha se cierra al enviar", hay("Despertar y comprobar"))
+        assertEquals(1, izq.uploads().size)
+        assertEquals(Pair(2160, 3060), Img.medida(izq.enPantalla()))
+        assertTrue(Wall.pending.isEmpty())
+    }
+
+    @Test
+    fun arrastrarUnaImagenAUnCuadroLaDejaPendiente() = prueba {
+        abrir("wall")
+        val thumb = compose.onNodeWithContentDescription("2160x3060 · Póster de ejemplo KIOTO")
+        val from = thumb.fetchSemanticsNode().boundsInRoot.center
+        val to = compose.onNodeWithContentDescription("Cuadro Marco grande Der").fetchSemanticsNode().boundsInRoot.center
+
+        // Mantener pulsada la miniatura y llevarla hasta el cuadro derecho.
+        thumb.performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 300L)
+            val steps = 15
+            for (i in 0 until steps) moveBy((to - from) / steps.toFloat())
+            up()
+        }
+
+        esperar(20, "que la imagen arrastrada quede pendiente en el cuadro derecho") { Wall.pending.containsKey("demo-r") && !Wall.busy }
+        assertEquals("2160x3060 · Póster de ejemplo KIOTO", Wall.pending["demo-r"]!!.item.label)
+        compose.onNodeWithText("Enviar (2)").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Cuadro Marco grande Der, con imagen pendiente de enviar").assertIsDisplayed()
+        assertTrue("El cuadro izquierdo conserva su propuesta", Wall.pending.containsKey("demo-l"))
     }
 
     @Test
@@ -490,6 +549,17 @@ class InterfazTest {
         compose.onNodeWithText("Buscar en la biblioteca").performTextInput("panor")
         esperar(5, "que solo quede la panorámica") { hayDescripcion("Panorámica de ejemplo") && !hayDescripcion("Póster de ejemplo · ALPES") }
 
+        // Con el teclado abierto no hay sitio para todo: la pared se recoge y el resultado sigue a la vista.
+        try {
+            compose.waitUntil(6000L) { tecladoAbierto() }
+        } catch (e: Throwable) {
+            // este emulador no ha sacado el teclado en pantalla
+        }
+        val keyboard = tecladoAbierto()
+        esperar(8, "que el resultado de la búsqueda se vea mientras se escribe") { seVe("Panorámica de ejemplo") }
+        if (keyboard) assertFalse("Mientras se busca con el teclado, la pared se recoge", hayDescripcion("Cuadro Cuadro pequeño"))
+
+        // Al abrir la imagen se cierra el teclado y la pared vuelve.
         compose.onNodeWithContentDescription("Panorámica de ejemplo").performClick()
         esperar(5, "la ficha de la imagen") { hay("Como una ventana (respeta el hueco)") }
         assertTrue(hay("Repartir entre Marco grande Izq y Marco grande Der (para imágenes apaisadas)"))
@@ -499,6 +569,7 @@ class InterfazTest {
         compose.onNodeWithText("Enviar (2)").assertIsDisplayed()
 
         // El encuadre de una imagen repartida se ajusta en conjunto.
+        esperar(8, "que la pared vuelva a verse al cerrar el teclado") { seVe("Cuadro Marco grande Izq, con imagen pendiente de enviar") }
         val before = Wall.pending["demo-l"]!!.cx
         compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").performClick()
         esperar(5, "la ficha del cuadro") { hay("Encuadrar") }
@@ -567,7 +638,10 @@ class InterfazTest {
         intent.putExtra(Intent.EXTRA_STREAM, fotoDelSistema(Img.liso(900, 1200, Img.MAGENTA)))
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
-        escenario = ActivityScenario.launch(intent)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        // Al recibir la foto la app marca el aviso como atendido (cambia su propio intent), y
+        // ActivityScenario deja de reconocerla: se abre directamente.
+        abierta = InstrumentationRegistry.getInstrumentation().startActivitySync(intent)
         esperar(30, "que se abra la ficha de la foto recibida") { hay("Poner en Marco grande Izq") }
 
         assertEquals("1 imagen(es) añadidas a la biblioteca. Elige en qué cuadro ponerla.", Wall.status)
@@ -655,6 +729,62 @@ class InterfazTest {
         compose.onNodeWithText("← Volver").performClick()
         esperar(5, "la pared") { hay("Cuadros Vivos") }
         compose.onNodeWithText("Enviar (1)").assertIsDisplayed()
+    }
+
+    @Test
+    fun enAjustesSeGuardanLasClavesYSeCompruebaLaDeGemini() = prueba {
+        nube.models = listOf("gemini-3.5-flash", "gemini-3.1-flash-image", "gemini-3.5-flash-lite")
+        abrir("wall")
+        compose.onNodeWithContentDescription("Configuración").performClick()
+        esperar(5, "los ajustes") { hay("Clave de Serper (buscar imágenes; prueba gratis)") }
+
+        compose.onNodeWithText("Clave de Serper (buscar imágenes; prueba gratis)").performTextReplacement("clave-nueva-serper")
+        compose.onNodeWithText("Separación entre las imágenes de dos cuadros contiguos (cm)").performScrollTo().performTextReplacement("18,5")
+        compose.onNodeWithText("Variantes por cuadro al generar (1 a 3; multiplica el coste)").performScrollTo().performTextReplacement("7")
+        compose.onNodeWithText("Guardar").performScrollTo().performClick()
+        esperar(5, "la confirmación del guardado") { hay("Guardado") }
+        val cfg = Store.load(Lab.ctx)
+        assertEquals("clave-nueva-serper", cfg.serperKey)
+        assertEquals(18.5f, cfg.gapCm, 0.001f)
+        assertEquals("Las variantes se limitan a tres", 3, cfg.variants)
+        assertEquals("demo", cfg.geminiKey)
+        assertEquals("Los cuadros no se tocan", 3, cfg.frames.size)
+
+        compose.onNodeWithText("Comprobar clave de Gemini").performScrollTo().performClick()
+        esperar(20, "el resultado de comprobar la clave") {
+            hay("Clave válida (3 modelos). Texto: gemini-3.5-flash · Imagen: gemini-3.1-flash-image.")
+        }
+        assertEquals("demo", nube.last("modelos").query["key"])
+
+        compose.onNodeWithText("Buscar actualización", substring = true).performScrollTo().performClick()
+        esperar(20, "el resultado de buscar actualización") { hay("No hay nada más nuevo que la compilación", parcial = true) }
+    }
+
+    @Test
+    fun unCuadroSeRenombraYSeQuitaConConfirmacion() = prueba {
+        abrir("wall")
+        compose.onNodeWithContentDescription("Configuración").performClick()
+        esperar(5, "la configuración") { hay("← Volver") }
+        compose.onNodeWithText("Cuadros").performClick()
+        esperar(5, "la lista de cuadros") { hay("Detectar cuadros") }
+
+        compose.onAllNodesWithText("Editar")[0].performScrollTo().performClick()
+        esperar(5, "el diálogo del cuadro") { hay("MAC Bluetooth") }
+        compose.onNodeWithText("Nombre (p. ej. Izquierda)").performTextReplacement("Entrada")
+        compose.onNodeWithText("Guardar").performClick()
+        esperar(5, "el nombre nuevo en la lista") { hay("Entrada") }
+        assertEquals("Entrada", Store.load(Lab.ctx).frames[0].name)
+        assertEquals("Lo demás del cuadro no cambia", peq.address, Store.load(Lab.ctx).frames[0].ip)
+
+        compose.onAllNodesWithText("Quitar")[0].performScrollTo().performClick()
+        esperar(5, "la confirmación") { hay("¿Quitar «Entrada»?") }
+        compose.onNode(hasText("Quitar") and hasAnyAncestor(isDialog())).performClick()
+        esperar(5, "que el cuadro desaparezca de la lista") { !hay("Entrada") }
+        assertEquals(listOf("demo-l", "demo-r"), Store.load(Lab.ctx).frames.map { it.id })
+
+        compose.onNodeWithText("← Volver").performClick()
+        esperar(5, "la pared sin ese cuadro") { hay("Cuadros Vivos") && !hayDescripcion("Cuadro Entrada") }
+        assertTrue(hayDescripcion("Cuadro Marco grande Der"))
     }
 
     @Test

@@ -88,6 +88,7 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -117,6 +118,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -381,7 +384,18 @@ fun WallScreen(
     }
 
     val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     val haptic = LocalHapticFeedback.current
+    // Con el teclado abierto para buscar en la biblioteca no queda sitio para los resultados:
+    // mientras se escribe, la pared se recoge y la bandeja ocupa su lugar.
+    val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    val keyboardOpen by remember(imeInsets, density) { derivedStateOf { imeInsets.getBottom(density) > 0 } }
+    val searching = Wall.segment == 1 && keyboardOpen
+    LaunchedEffect(searching) {
+        // Los cuadros dejan de estar en pantalla: no deben recibir lo que se suelte donde estaban.
+        if (searching) frameBounds.clear()
+    }
     var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     var libQuery by remember { mutableStateOf("") }
     var selecting by remember { mutableStateOf(false) }
@@ -616,56 +630,58 @@ fun WallScreen(
                     }
                 }
 
-                // La pared: cada cuadro con lo que muestra o lo que tiene pendiente.
-                Row(
-                    Modifier
-                        .padding(horizontal = 12.dp)
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    MaterialTheme.colorScheme.surfaceContainerLow,
+                if (!searching) {
+                    // La pared: cada cuadro con lo que muestra o lo que tiene pendiente.
+                    Row(
+                        Modifier
+                            .padding(horizontal = 12.dp)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        MaterialTheme.colorScheme.surfaceContainerLow,
+                                    ),
                                 ),
-                            ),
-                        )
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 18.dp, vertical = 18.dp),
-                    horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.Bottom,
-                ) {
-                    val tallest = max(1, config.frames.maxOfOrNull { it.targetHeight } ?: 1)
-                    // Se reduce la escala hasta que todos los cuadros caben a lo ancho sin desplazar.
-                    val gaps = 18f * max(0, config.frames.size - 1)
-                    val available = LocalConfiguration.current.screenWidthDp - 24f - 36f - gaps
-                    var wallScale = 1f
-                    for (pass in 0 until 4) {
-                        var needed = 0f
-                        for (f in config.frames) {
-                            val h = (170f * f.targetHeight / tallest.toFloat()).coerceAtLeast(84f) * wallScale
-                            needed += max(h * f.targetWidth / f.targetHeight.toFloat(), 76f)
+                            )
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 18.dp, vertical = 18.dp),
+                        horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        val tallest = max(1, config.frames.maxOfOrNull { it.targetHeight } ?: 1)
+                        // Se reduce la escala hasta que todos los cuadros caben a lo ancho sin desplazar.
+                        val gaps = 18f * max(0, config.frames.size - 1)
+                        val available = LocalConfiguration.current.screenWidthDp - 24f - 36f - gaps
+                        var wallScale = 1f
+                        for (pass in 0 until 4) {
+                            var needed = 0f
+                            for (f in config.frames) {
+                                val h = (170f * f.targetHeight / tallest.toFloat()).coerceAtLeast(84f) * wallScale
+                                needed += max(h * f.targetWidth / f.targetHeight.toFloat(), 76f)
+                            }
+                            if (needed > available && needed > 0f) wallScale *= available / needed
                         }
-                        if (needed > available && needed > 0f) wallScale *= available / needed
+                        for (frame in config.frames) {
+                            val relative = frame.targetHeight / tallest.toFloat()
+                            val tileHeight = ((170f * relative).coerceAtLeast(84f) * wallScale).dp
+                            val hovered = dragItem != null && frameBounds[frame.id]?.contains(dragPos) == true
+                            FrameTile(
+                                ctx = ctx,
+                                frame = frame,
+                                tileHeight = tileHeight,
+                                pending = Wall.pending[frame.id],
+                                highlighted = hovered,
+                                active = Wall.activeFrames.contains(frame.id),
+                                tick = Wall.tick,
+                                onBounds = { frameBounds[frame.id] = it },
+                                onTap = { sheetFrameId = frame.id },
+                            )
+                        }
                     }
-                    for (frame in config.frames) {
-                        val relative = frame.targetHeight / tallest.toFloat()
-                        val tileHeight = ((170f * relative).coerceAtLeast(84f) * wallScale).dp
-                        val hovered = dragItem != null && frameBounds[frame.id]?.contains(dragPos) == true
-                        FrameTile(
-                            ctx = ctx,
-                            frame = frame,
-                            tileHeight = tileHeight,
-                            pending = Wall.pending[frame.id],
-                            highlighted = hovered,
-                            active = Wall.activeFrames.contains(frame.id),
-                            tick = Wall.tick,
-                            onBounds = { frameBounds[frame.id] = it },
-                            onTap = { sheetFrameId = frame.id },
-                        )
-                    }
+                    SetupCard(config, onSettings)
                 }
-                SetupCard(config, onSettings)
 
                 if (Wall.pending.isNotEmpty()) {
                     Row(
@@ -817,6 +833,9 @@ fun WallScreen(
                                 if (selecting) {
                                     selected = if (selected.contains(item.id)) selected - item.id else selected + item.id
                                 } else {
+                                    // Se cierra el teclado de la búsqueda para que la pared vuelva a verse.
+                                    keyboard?.hide()
+                                    focusManager.clearFocus()
                                     openItem = item
                                 }
                             }
