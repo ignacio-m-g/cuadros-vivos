@@ -413,6 +413,40 @@ object Pusher {
         out
     }
 
+    /**
+     * Despierta varios cuadros antes de empezar a mover datos con ninguno: mientras el móvil sube
+     * o baja imágenes por la Wi-Fi, a su Bluetooth le cuesta mucho más conectar con los que
+     * faltan. A los que ya contestan se les va hablando para que no se duerman mientras tanto.
+     * Devuelve los ids de los que contestaron.
+     */
+    suspend fun rouse(ctx: Context, frames: List<Frame>, say: (String) -> Unit = {}): Set<String> = withContext(Dispatchers.IO) {
+        val ready: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        val gate = CompletableDeferred<Unit>()
+        val waking = AtomicInteger(frames.size)
+        coroutineScope {
+            frames.map { frame ->
+                async {
+                    lockFor(frame.id).withLock {
+                        val info = try {
+                            reach(ctx, frame, say).info
+                        } finally {
+                            if (waking.decrementAndGet() <= 0) gate.complete(Unit)
+                        }
+                        if (info != null) {
+                            saveInfo(ctx, frame, info)
+                            ready.add(frame.id)
+                            if (!gate.isCompleted) {
+                                say("${frame.name} está listo; esperando a los demás…")
+                                hold(FrameClient(frame.ip), gate, timing.wakeBudgetMs * 2L)
+                            }
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+        ready
+    }
+
     /** Envía una imagen a un solo cuadro. */
     suspend fun send(ctx: Context, frame: Frame, jpeg: ByteArray): Boolean {
         return sendAll(ctx, listOf(Delivery(frame, jpeg)))[frame.id]?.ok == true

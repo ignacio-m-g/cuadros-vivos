@@ -433,11 +433,16 @@ object Assistant {
     suspend fun loadFromFrames(ctx: Context, progress: (String) -> Unit): FrameImages = withContext(Dispatchers.IO) {
         val cfg = Store.load(ctx)
         progress("Despertando los cuadros y leyendo sus imágenes… (puede tardar un par de minutos)")
+        // Primero se despiertan todos y después se leen: con el móvil bajando imágenes por la
+        // Wi-Fi, a su Bluetooth le cuesta mucho más conectar con los cuadros que faltan.
+        val awake = Pusher.rouse(ctx, cfg.frames, progress)
+        progress("Leyendo las imágenes de los cuadros…")
         val perFrame = coroutineScope {
             cfg.frames.map { frame ->
                 async {
                     val out = ArrayList<TrayItem>()
-                    val listed = Pusher.listImages(ctx, frame)
+                    val listed = if (awake.contains(frame.id)) Pusher.listImages(ctx, frame) else null
+                    if (!awake.contains(frame.id)) Store.log(ctx, "${frame.name}: no responde; no se pueden leer sus imágenes")
                     val entries = (listed ?: emptyList())
                         .filter { !it.first.substringAfterLast('/').startsWith("cv_") }
                         .sortedByDescending { it.second }
@@ -517,8 +522,12 @@ object Assistant {
 
         val look = Looks.current
         val seconds = (hours * 3600f).toInt().coerceAtLeast(300)
+        // Antes de subir nada se despiertan todos (mismo motivo que al leer los cuadros).
+        val awake = Pusher.rouse(ctx, frames, progress)
+        val asleep = frames.filter { !awake.contains(it.id) }
+        for (frame in asleep) Store.log(ctx, "${frame.name}: no responde; no se pudo crear la rotación")
         val results = coroutineScope {
-            frames.map { frame ->
+            frames.filter { awake.contains(it.id) }.map { frame ->
                 async {
                     val uploaded = Pusher.rotation(
                         ctx, frame, files.size, seconds,
@@ -542,7 +551,9 @@ object Assistant {
         if (ok.isEmpty()) throw IOException("Ningún cuadro aceptó la rotación. Mira ⚙ → Log.")
         // Se informa del intervalo real: por debajo de cinco minutos el cuadro no rota.
         val every = if (hours >= 1f) "${hours.toString().removeSuffix(".0")} h" else "${seconds / 60} min"
-        "Rotación en marcha en ${ok.joinToString(", ") { it.first }}: ${ok[0].second} fotos, cambio cada $every. La hace el propio cuadro."
+        val failed = frames.map { it.name }.filter { name -> ok.none { it.first == name } }
+        val missing = if (failed.isEmpty()) "" else " No se pudo en ${failed.joinToString(", ")}: mira ⚙ → Log."
+        "Rotación en marcha en ${ok.joinToString(", ") { it.first }}: ${ok[0].second} fotos, cambio cada $every. La hace el propio cuadro.$missing"
     }
 
     /** Convierte una escena guardada en envíos, emparejando cada imagen con su cuadro actual. */

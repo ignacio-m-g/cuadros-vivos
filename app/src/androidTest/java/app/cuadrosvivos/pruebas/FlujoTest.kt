@@ -888,6 +888,51 @@ class FlujoTest {
     }
 
     @Test
+    fun laRotacionDespiertaATodosAntesDeSubirNada(): Unit = runBlocking {
+        dormirTodos()
+        izq.tardaEnDespertarMs = 150L
+        peq.tardaEnDespertarMs = 1800L
+        val photos = listOf(liso("f1.jpg", Img.ROJO), liso("f2.jpg", Img.VERDE))
+
+        val text = Assistant.createRotation(ctx, photos, setOf("izq", "peq"), 1f, false) { }
+
+        assertEquals(
+            "Rotación en marcha en Marco grande Izq, Cuadro pequeño 1: 2 fotos, cambio cada 1 h. La hace el propio cuadro.",
+            text,
+        )
+        for (f in listOf(izq, peq)) {
+            assertEquals("${f.name}: un pulso", 1, f.pulsos.get())
+            assertEquals("${f.name}: modo rotación", 1, f.playType)
+            assertEquals(2, f.uploads().size)
+        }
+        // El izquierdo despertó mucho antes, pero no recibe fotos hasta que el pequeño también está despierto:
+        // así el Bluetooth no tiene que competir con las subidas por la Wi-Fi.
+        val firstUpload = izq.uploads().minOf { it.at }
+        assertTrue("La primera subida salió ${peq.enLaRedDesde - firstUpload} ms antes de despertar el otro cuadro", firstUpload >= peq.enLaRedDesde)
+        assertEquals("El cuadro que no se eligió sigue dormido", 0, der.intentosDeBluetooth.get())
+    }
+
+    @Test
+    fun siUnCuadroNoDespiertaLaRotacionSeCreaEnLosDemasYSeAvisa(): Unit = runBlocking {
+        dormirTodos()
+        izq.tardaEnDespertarMs = 150L
+        der.fallosDeBluetooth.set(99)
+        val photos = listOf(liso("f1.jpg", Img.ROJO), liso("f2.jpg", Img.VERDE))
+
+        val text = Assistant.createRotation(ctx, photos, setOf("izq", "der"), 1f, false) { }
+
+        assertEquals(
+            "Rotación en marcha en Marco grande Izq: 2 fotos, cambio cada 1 h. La hace el propio cuadro. " +
+                "No se pudo en Marco grande Der: mira ⚙ → Log.",
+            text,
+        )
+        assertEquals(1, izq.playType)
+        assertEquals("No hizo falta volver a despertarlo tras la espera", 1, izq.pulsos.get())
+        assertTrue(der.uploads().isEmpty())
+        assertTrue(Lab.registro().contains("Marco grande Der: no responde; no se pudo crear la rotación"))
+    }
+
+    @Test
     fun laRotacionAvisaSiNoSePuedeCrear(): Unit = runBlocking {
         val photo = liso("f1.jpg", Img.ROJO)
         assertEquals("Elige al menos una foto y un cuadro", fallo { Assistant.createRotation(ctx, emptyList(), setOf("izq"), 1f, false) { } })
@@ -950,6 +995,10 @@ class FlujoTest {
 
         assertEquals(listOf("Marco grande Izq · playa.jpg"), loaded.items.map { it.label })
         assertEquals(setOf("Marco grande Der", "Cuadro pequeño 1"), loaded.missing.toSet())
+        // Al izquierdo no se le empieza a leer hasta haber terminado de intentarlo con los otros dos.
+        val listing = izq.hits.first { it.path == "/gallery/list" }.at
+        assertTrue("Empezó a leer a los ${listing - izq.enLaRedDesde} ms de despertar", listing - izq.enLaRedDesde >= 2000L)
+        assertEquals("Mientras esperaba no se durmió", 1, izq.pulsos.get())
         assertTrue("Tardó ${System.currentTimeMillis() - started} ms", System.currentTimeMillis() - started < 30_000L)
         val log = Lab.registro()
         assertTrue(log.contains("Marco grande Der: no responde; no se pueden leer sus imágenes"))
