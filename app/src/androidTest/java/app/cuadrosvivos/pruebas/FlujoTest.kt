@@ -445,6 +445,21 @@ class FlujoTest {
     }
 
     @Test
+    fun conLaSincroniaDesactivadaCadaCuadroRecibeSuImagenEnCuantoDespierta(): Unit = runBlocking {
+        dormirTodos()
+        Store.update(ctx) { it.copy(syncRepaint = false) }
+        izq.tardaEnDespertarMs = 150L
+        der.tardaEnDespertarMs = 2200L
+
+        val result = Assistant.send(ctx, tresColores().take(2)) { }
+
+        assertEquals("Enviadas 2. $enviadasTodas", result.first)
+        val gap = der.uploads()[0].at - izq.uploads()[0].at
+        assertTrue("El izquierdo no espera al derecho (llegaron con $gap ms de diferencia)", gap > 1200L)
+        assertTrue("Al izquierdo le llega antes de que el derecho despierte", izq.uploads()[0].at < der.enLaRedDesde)
+    }
+
+    @Test
     fun mientrasEsperaALosDemasElCuadroNoSeDuerme(): Unit = runBlocking {
         // El izquierdo se dormiría a los 1,2 s sin que nadie le hable; el derecho tarda 2,5 s en despertar.
         dormirTodos()

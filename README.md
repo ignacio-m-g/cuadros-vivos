@@ -66,7 +66,8 @@ programadas en segundo plano.
    espera a que conteste por la Wi-Fi. Si el pulso falla o el cuadro no aparece, se repite durante
    minuto y medio como mucho.
 2. Los cuadros que ya están listos esperan a los demás (45 s como mucho) y entonces la imagen sale
-   hacia todos a la vez, para que repinten juntos.
+   hacia todos a la vez, para que repinten juntos. Se puede desactivar en ⚙ → Ajustes («Repintar
+   los cuadros a la vez»): entonces cada cuadro recibe su imagen en cuanto despierta.
 3. La imagen se sube siempre con `POST /upload?show_now=1` (subir y mostrar en una sola llamada),
    que es lo comprobado con los cuadros reales. Subir sin mostrar y ordenar `/show` después falló
    la primera vez que se usó con los cuadros de 28,5" (firmware 0.3.1), sin causa determinada, y

@@ -360,6 +360,7 @@ class LogicaTest {
             lookSaturation = 1.3f,
             lookContrast = 0.9f,
             lookBrightness = 0.1f,
+            syncRepaint = false,
         )
         assertEquals(full, Config.fromJson(JSONObject(full.toJson().toString())))
     }
@@ -392,6 +393,7 @@ class LogicaTest {
         assertEquals(1.1f, old.lookSaturation, 0.001f)
         assertEquals(1.1f, old.lookContrast, 0.001f)
         assertEquals(0f, old.lookBrightness, 0.001f)
+        assertTrue("Repintar a la vez viene activado", old.syncRepaint)
     }
 
     @Test

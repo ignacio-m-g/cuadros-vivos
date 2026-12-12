@@ -385,19 +385,21 @@ object Pusher {
     }
 
     /**
-     * Envía a cada cuadro su imagen. Primero se despiertan todos; los que ya están listos esperan
-     * (un tiempo limitado) a los demás y entonces la imagen sale hacia todos a la vez, para que
-     * repinten juntos. La subida es siempre la directa, "subir y mostrar". Devuelve, por id de
-     * cuadro, cómo acabó. onDone avisa según termina cada uno.
+     * Envía a cada cuadro su imagen. Primero se despiertan todos; con "sync", los que ya están
+     * listos esperan (un tiempo limitado) a los demás y entonces la imagen sale hacia todos a la
+     * vez, para que repinten juntos; sin él, cada uno la recibe en cuanto despierta. La subida es
+     * siempre la directa, "subir y mostrar". Devuelve, por id de cuadro, cómo acabó. onDone avisa
+     * según termina cada uno.
      */
     suspend fun sendAll(
         ctx: Context,
         list: List<Delivery>,
+        sync: Boolean = true,
         say: (String) -> Unit = {},
         onDone: (String, Boolean) -> Unit = { _, _ -> },
     ): Map<String, Outcome> = withContext(Dispatchers.IO) {
         val out = ConcurrentHashMap<String, Outcome>()
-        val gate = if (list.size > 1) CompletableDeferred<Unit>() else null
+        val gate = if (sync && list.size > 1) CompletableDeferred<Unit>() else null
         val waking = AtomicInteger(list.size)
         coroutineScope {
             list.map { delivery ->

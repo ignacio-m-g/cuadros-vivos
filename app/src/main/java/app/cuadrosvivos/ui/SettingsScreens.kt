@@ -32,6 +32,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -264,6 +265,7 @@ fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
     var imageModel by remember { mutableStateOf(config.imageModel) }
     var variants by remember { mutableStateOf(config.variants.toString()) }
     var gap by remember { mutableStateOf(config.gapCm.toString()) }
+    var sync by remember { mutableStateOf(config.syncRepaint) }
     var note by remember { mutableStateOf("") }
 
     // Se guarda al salir de la pantalla, aunque no se pulse "Guardar".
@@ -326,6 +328,23 @@ fun SettingsTab(config: Config, change: ((Config) -> Config) -> Unit) {
             label = { Text("Variantes por cuadro al generar (1 a 3; multiplica el coste)") },
             singleLine = true, modifier = Modifier.fillMaxWidth(),
         )
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                Text("Repintar los cuadros a la vez")
+                Text(
+                    "Al enviar a varios, los que ya están despiertos esperan al resto (45 s como mucho). " +
+                        "Si da problemas, desactívalo: cada cuadro recibirá su imagen en cuanto despierte.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(
+                checked = sync,
+                onCheckedChange = { on ->
+                    sync = on
+                    change { it.copy(syncRepaint = on) }
+                },
+            )
+        }
         Button(onClick = {
             change {
                 it.copy(

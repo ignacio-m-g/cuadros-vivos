@@ -394,7 +394,8 @@ object Assistant {
                 "Enviando a ${ready.firstOrNull()?.first?.name ?: "el cuadro"}… (si está dormido puede tardar un minuto)"
             },
         )
-        val outcomes = Pusher.sendAll(ctx, ready.map { Delivery(it.first, it.third) }, progress) { frameId, _ ->
+        val sync = Store.load(ctx).syncRepaint
+        val outcomes = Pusher.sendAll(ctx, ready.map { Delivery(it.first, it.third) }, sync, progress) { frameId, _ ->
             active.remove(frameId)
             onFrames(HashSet(active))
         }

@@ -64,6 +64,11 @@ data class Config(
     val lookSaturation: Float = 1.1f,
     val lookContrast: Float = 1.1f,
     val lookBrightness: Float = 0f,
+    /**
+     * Al enviar a varios cuadros, los que ya están despiertos esperan al resto para repintar a la
+     * vez. Desactivado, cada cuadro recibe su imagen en cuanto despierta.
+     */
+    val syncRepaint: Boolean = true,
 ) {
     fun toJson(): JSONObject {
         val arr = JSONArray()
@@ -80,6 +85,7 @@ data class Config(
         o.put("lookSaturation", lookSaturation.toDouble())
         o.put("lookContrast", lookContrast.toDouble())
         o.put("lookBrightness", lookBrightness.toDouble())
+        o.put("syncRepaint", syncRepaint)
         return o
     }
 
@@ -103,6 +109,7 @@ data class Config(
                 lookSaturation = o.optDouble("lookSaturation", 1.1).toFloat().coerceIn(0f, 2f),
                 lookContrast = o.optDouble("lookContrast", 1.1).toFloat().coerceIn(0.5f, 1.5f),
                 lookBrightness = o.optDouble("lookBrightness", 0.0).toFloat().coerceIn(-0.3f, 0.3f),
+                syncRepaint = o.optBoolean("syncRepaint", true),
             )
         }
     }
