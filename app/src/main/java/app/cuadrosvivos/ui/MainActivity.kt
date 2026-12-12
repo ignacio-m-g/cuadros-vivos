@@ -3,6 +3,7 @@ package app.cuadrosvivos.ui
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.speech.RecognizerIntent
@@ -118,6 +119,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.IntentCompat
+import androidx.lifecycle.lifecycleScope
 import app.cuadrosvivos.ai.Assistant
 import app.cuadrosvivos.ai.Pending
 import app.cuadrosvivos.ai.TrayItem
@@ -138,6 +141,7 @@ import app.cuadrosvivos.update.SelfUpdate
 import app.cuadrosvivos.update.UpdateInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.File
@@ -157,10 +161,65 @@ class MainActivity : ComponentActivity() {
         resumeTick.intValue++
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShared(intent)
+    }
+
+    /** Imágenes compartidas desde otra app: se guardan en la biblioteca y se abre la primera. */
+    private fun handleShared(intent: Intent?) {
+        if (intent == null) return
+        val uris = ArrayList<Uri>()
+        if (intent.action == Intent.ACTION_SEND) {
+            val one = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+            if (one != null) uris.add(one)
+        } else if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            val many = IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+            if (many != null) uris.addAll(many)
+        }
+        if (uris.isEmpty()) return
+        // Para no volver a importarlas si Android recrea la pantalla con el mismo intent.
+        intent.action = Intent.ACTION_MAIN
+        intent.removeExtra(Intent.EXTRA_STREAM)
+
+        val ctx = applicationContext
+        Wall.status = "Recibiendo ${uris.size} imagen(es)…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            var first: TrayItem? = null
+            var added = 0
+            for (uri in uris) {
+                try {
+                    val input = contentResolver.openInputStream(uri) ?: continue
+                    val file = input.use { Gallery.addStream(ctx, it, "Compartida") }
+                    if (Renderer.bounds(file) == null) {
+                        Gallery.delete(ctx, file)
+                        continue
+                    }
+                    added++
+                    if (first == null) {
+                        first = TrayItem(id = file.path, thumb = file, full = file, candidate = null, label = "Compartida")
+                    }
+                } catch (e: Exception) {
+                    Store.log(ctx, "No se pudo recibir una imagen compartida: ${e.message}")
+                }
+            }
+            Wall.error = added == 0
+            Wall.status = if (added == 0) {
+                "No se pudo recibir la imagen compartida."
+            } else {
+                "$added imagen(es) añadidas a la biblioteca. Elige en qué cuadro ponerla."
+            }
+            Wall.segment = 1
+            Wall.tick = Wall.tick + 1
+            Wall.incoming = first
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         Scheduler.ensure(applicationContext)
+        handleShared(intent)
         setContent {
             AppTheme {
                 Root()
@@ -186,6 +245,8 @@ object Wall {
     var job: Job? = null
     /** Descarga en segundo plano de las candidatas a resolución completa. */
     var prefetch: Job? = null
+    /** Imagen recién compartida desde otra app, para abrir su ficha. */
+    var incoming by mutableStateOf<TrayItem?>(null)
 }
 
 @Composable
@@ -274,6 +335,16 @@ fun WallScreen(
     var schedules by remember { mutableStateOf(Schedules.load(ctx)) }
     var sheetFrameId by remember { mutableStateOf<String?>(null) }
     var scheduleScene by remember { mutableStateOf<Scene?>(null) }
+
+    // Imágenes llegadas desde otra app: refrescar la biblioteca y abrir la ficha de la primera.
+    val incoming = Wall.incoming
+    LaunchedEffect(Wall.tick, incoming) {
+        gallery = Gallery.list(ctx)
+        if (incoming != null) {
+            openItem = incoming
+            Wall.incoming = null
+        }
+    }
 
     val keyboard = LocalSoftwareKeyboardController.current
     val haptic = LocalHapticFeedback.current

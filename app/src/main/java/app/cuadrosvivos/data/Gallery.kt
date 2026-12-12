@@ -2,6 +2,7 @@ package app.cuadrosvivos.data
 
 import android.content.Context
 import java.io.File
+import java.io.InputStream
 
 data class GalleryItem(val file: File, val label: String, val time: Long)
 
@@ -24,6 +25,14 @@ object Gallery {
     fun addBytes(ctx: Context, bytes: ByteArray, label: String): File {
         val file = newFile(ctx)
         file.writeBytes(bytes)
+        sidecar(file).writeText(label)
+        return file
+    }
+
+    /** Guarda una imagen recibida de otra app (por ejemplo, compartida desde Google Fotos). */
+    fun addStream(ctx: Context, input: InputStream, label: String): File {
+        val file = newFile(ctx)
+        file.outputStream().use { input.copyTo(it) }
         sidecar(file).writeText(label)
         return file
     }
