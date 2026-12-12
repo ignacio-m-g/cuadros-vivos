@@ -25,6 +25,9 @@ import app.cuadrosvivos.frame.History
 import app.cuadrosvivos.frame.Pusher
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * Datos de demostración para sacar capturas automáticas en el emulador de la compilación.
@@ -98,7 +101,11 @@ object Demo {
         Pair(1500, 2100), Pair(3888, 5184), Pair(1200, 1700), Pair(2000, 2830),
     )
 
-    fun apply(ctx: Context, screen: String) {
+    /**
+     * hosts: direcciones "host:puerto" de cuadros simulados, en el orden pequeño, izquierdo y
+     * derecho. Si no se dan, se usan IP de ejemplo que no responden.
+     */
+    fun apply(ctx: Context, screen: String, hosts: List<String> = emptyList()) {
         // Biblioteca de ejemplo: nueve verticales y una panorámica.
         var gallery = Gallery.list(ctx)
         if (gallery.size < 10) {
@@ -113,9 +120,9 @@ object Demo {
         val wide = gallery.first { it.label.startsWith("Panorámica") }.file
         val files = gallery.filter { !it.label.startsWith("Panorámica") }.map { it.file }
 
-        val small = Frame("demo-s", "Cuadro pequeño", "192.168.1.88", "F4:90:F2:00:00:01", 1200, 1600, 36)
-        val left = Frame("demo-l", "Marco grande Izq", "192.168.1.104", "DA:13:09:00:00:02", 2160, 3060, 100)
-        val right = Frame("demo-r", "Marco grande Der", "192.168.1.105", "DF:E0:79:00:00:03", 2160, 3060, 18)
+        val small = Frame("demo-s", "Cuadro pequeño", hosts.getOrNull(0) ?: "192.168.1.88", "F4:90:F2:00:00:01", 1200, 1600, 36)
+        val left = Frame("demo-l", "Marco grande Izq", hosts.getOrNull(1) ?: "192.168.1.104", "DA:13:09:00:00:02", 2160, 3060, 100)
+        val right = Frame("demo-r", "Marco grande Der", hosts.getOrNull(2) ?: "192.168.1.105", "DF:E0:79:00:00:03", 2160, 3060, 18)
         val cfg = Store.update(ctx) {
             it.copy(frames = listOf(small, left, right), geminiKey = "demo", serperKey = "demo")
         }
@@ -132,7 +139,9 @@ object Demo {
             Scenes.save(ctx, "Navidad", listOf(SceneEntry(left.id, files[5], 0.5f, 0.5f, 1f), SceneEntry(right.id, files[6], 0.5f, 0.5f, 1f)))
             Scenes.save(ctx, "Verano", listOf(SceneEntry(left.id, files[0], 0.5f, 0.5f, 1f), SceneEntry(right.id, files[8], 0.5f, 0.5f, 1f), SceneEntry(small.id, files[2], 0.5f, 0.5f, 1f)))
             val first = Scenes.list(ctx).firstOrNull()
-            if (first != null) Schedules.set(ctx, Schedule(first.id, 8, 0, "all"))
+            // Se marca como ya aplicada hoy para que la tarea en segundo plano no la dispare durante la demostración.
+            val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            if (first != null) Schedules.set(ctx, Schedule(first.id, 8, 0, "all", today))
         }
 
         val items = files.take(9).mapIndexed { i, f ->

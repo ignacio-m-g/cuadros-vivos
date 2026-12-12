@@ -23,7 +23,11 @@ data class UpdateInfo(val build: Int, val url: String)
  * descarga el APK y lo instala encima. Solo para la fase de pruebas (fuera de Google Play).
  */
 object SelfUpdate {
-    private const val RELEASE = "https://api.github.com/repos/ignacio-m-g/cuadros-vivos/releases/tags/poc"
+    const val DEFAULT_RELEASE_URL = "https://api.github.com/repos/ignacio-m-g/cuadros-vivos/releases/tags/poc"
+
+    /** Dirección de la publicación. Solo se cambia en las pruebas, para usar un servidor simulado. */
+    @Volatile
+    var releaseUrl: String = DEFAULT_RELEASE_URL
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -38,7 +42,7 @@ object SelfUpdate {
     /** Devuelve la compilación publicada si es más nueva que la instalada. */
     suspend fun check(ctx: Context): UpdateInfo? = withContext(Dispatchers.IO) {
         try {
-            val req = Request.Builder().url(RELEASE).header("Accept", "application/vnd.github+json").build()
+            val req = Request.Builder().url(releaseUrl).header("Accept", "application/vnd.github+json").build()
             http.newCall(req).execute().use { resp ->
                 val text = resp.body?.string()
                 if (!resp.isSuccessful || text == null) {

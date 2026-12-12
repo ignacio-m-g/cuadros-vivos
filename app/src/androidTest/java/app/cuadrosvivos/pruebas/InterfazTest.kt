@@ -1,0 +1,667 @@
+package app.cuadrosvivos.pruebas
+
+import android.content.ContentValues
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.StrictMode
+import android.provider.MediaStore
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pinch
+import androidx.compose.ui.test.printToString
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import app.cuadrosvivos.data.Gallery
+import app.cuadrosvivos.data.Scenes
+import app.cuadrosvivos.data.Schedule
+import app.cuadrosvivos.data.Schedules
+import app.cuadrosvivos.data.Store
+import app.cuadrosvivos.engine.Look
+import app.cuadrosvivos.ui.Demo
+import app.cuadrosvivos.ui.MainActivity
+import app.cuadrosvivos.ui.Wall
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TestName
+import org.junit.runner.RunWith
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Calendar
+
+/**
+ * La app manejada como lo haría una persona: se abre la pantalla de verdad en el emulador, se
+ * tocan botones, se escribe y se desliza, y se comprueba lo que se ve y lo que llega a los
+ * cuadros (simulados). Parte de los datos de demostración: un cuadro pequeño y dos grandes.
+ */
+@RunWith(AndroidJUnit4::class)
+class InterfazTest {
+    @get:Rule
+    val compose = createEmptyComposeRule()
+
+    @get:Rule
+    val nombre = TestName()
+
+    private var escenario: ActivityScenario<MainActivity>? = null
+    private lateinit var nube: FakeCloud
+    private lateinit var peq: FakeFrame
+    private lateinit var izq: FakeFrame
+    private lateinit var der: FakeFrame
+    private val creadas = ArrayList<Uri>()
+    private val enviadasTodas = "El cuadro tarda en torno a medio minuto en repintar."
+
+    @Before
+    fun preparar() {
+        Lab.reset()
+        nube = FakeCloud()
+        nube.conectar()
+        peq = FakeFrame("Cuadro pequeño", 1200, 1600)
+        izq = FakeFrame("Marco grande Izq")
+        der = FakeFrame("Marco grande Der")
+    }
+
+    @After
+    fun recoger() {
+        Wall.job?.cancel()
+        Wall.prefetch?.cancel()
+        escenario?.close()
+        nube.apagar()
+        peq.apagar()
+        izq.apagar()
+        der.apagar()
+        for (uri in creadas) {
+            try {
+                Lab.ctx.contentResolver.delete(uri, null, null)
+            } catch (e: Exception) {
+                // la foto de prueba ya no está
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ Utilidades
+
+    /** Direcciones de los cuadros simulados en el orden de la demostración: pequeño, izquierdo y derecho. */
+    private fun direcciones(): List<String> = listOf(peq.address, izq.address, der.address)
+
+    /** Abre la app; con "demo" arranca con los datos de demostración apuntando a los cuadros simulados. */
+    private fun abrir(demo: String? = null) {
+        val intent = Intent(Lab.ctx, MainActivity::class.java)
+        if (demo != null) {
+            intent.putExtra("demo", demo)
+            intent.putExtra("demoHosts", direcciones().joinToString(","))
+        }
+        escenario = ActivityScenario.launch(intent)
+        esperar(30, "que aparezca la pantalla principal") { hay("Cuadros Vivos") }
+    }
+
+    private fun hay(text: String, parcial: Boolean = false): Boolean {
+        return compose.onAllNodesWithText(text, substring = parcial).fetchSemanticsNodes(false).isNotEmpty()
+    }
+
+    private fun hayDescripcion(text: String): Boolean {
+        return compose.onAllNodesWithContentDescription(text).fetchSemanticsNodes(false).isNotEmpty()
+    }
+
+    private fun esperar(segundos: Int, que: String, condicion: () -> Boolean) {
+        try {
+            compose.waitUntil(segundos * 1000L, condicion)
+        } catch (e: Throwable) {
+            throw AssertionError("No llegó a ocurrir en $segundos s: $que", e)
+        }
+    }
+
+    private fun pantalla(): String {
+        return try {
+            compose.onAllNodes(isRoot()).printToString(40).take(9000)
+        } catch (e: Throwable) {
+            "(no se pudo leer la pantalla: ${e.message})"
+        }
+    }
+
+    /** Guarda una captura de la pantalla cuando una prueba falla, para ver qué había. */
+    private fun captura() {
+        try {
+            val dir = InstrumentationRegistry.getArguments().getString("additionalTestOutputDir") ?: return
+            val shot = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return
+            val small = Bitmap.createScaledBitmap(shot, shot.width / 2, shot.height / 2, true)
+            val folder = File(dir)
+            folder.mkdirs()
+            FileOutputStream(File(folder, "fallo-${nombre.methodName}.png")).use { small.compress(Bitmap.CompressFormat.PNG, 90, it) }
+        } catch (e: Throwable) {
+            // sin captura
+        }
+    }
+
+    /** Ejecuta la prueba y, si falla, añade al error lo que había en pantalla. */
+    private fun prueba(block: () -> Unit) {
+        try {
+            block()
+        } catch (e: Throwable) {
+            captura()
+            throw AssertionError(
+                "${e.message}\n--- Estado: «${Wall.status}» (ocupada: ${Wall.busy}, error: ${Wall.error})\n--- En pantalla:\n${pantalla()}",
+                e,
+            )
+        }
+    }
+
+    private fun terminado(prefix: String): Boolean = Wall.status.startsWith(prefix) && !Wall.busy
+
+    private fun centro(frame: FakeFrame): Int = Img.color(frame.enPantalla(), 0.5f, 0.5f)
+
+    /** Deja una foto en la galería del sistema, como las que comparte Google Fotos. */
+    private fun fotoDelSistema(bytes: ByteArray): Uri {
+        val resolver = Lab.ctx.contentResolver
+        try {
+            val values = ContentValues()
+            values.put(MediaStore.Images.Media.DISPLAY_NAME, "cuadros-vivos-prueba-" + System.currentTimeMillis() + ".jpg")
+            values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                val out = resolver.openOutputStream(uri)
+                if (out != null) {
+                    out.use { it.write(bytes) }
+                    creadas.add(uri)
+                    return uri
+                }
+            }
+        } catch (e: Exception) {
+            // sin galería del sistema en este emulador: se comparte como fichero
+        }
+        StrictMode.setVmPolicy(StrictMode.VmPolicy.Builder().build())
+        return Uri.fromFile(Lab.archivo("compartida.jpg", bytes))
+    }
+
+    // ------------------------------------------------------------ La pared
+
+    @Test
+    fun laParedMuestraLosCuadrosYLaPropuesta() = prueba {
+        abrir("wall")
+        compose.onNodeWithText("Cuadros Vivos").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Cuadro Cuadro pequeño").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Cuadro Marco grande Der").assertIsDisplayed()
+        compose.onNodeWithText("pendiente").assertIsDisplayed()
+        compose.onNodeWithText("batería baja 18%").assertIsDisplayed()
+        compose.onNodeWithText("Enviar (1)").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText("Guardar escena").assertIsDisplayed()
+        compose.onNodeWithText("Resultados (9)").assertIsDisplayed()
+        assertTrue(hay("Propuesta lista", parcial = true))
+        compose.onNodeWithContentDescription("Dictar la petición").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Enviar la petición").assertIsNotEnabled()
+
+        // Quitar la propuesta deja la pared como estaba.
+        compose.onNodeWithText("Limpiar").performClick()
+        esperar(5, "que desaparezca el botón de enviar") { !hay("Enviar (1)") }
+        compose.onNodeWithContentDescription("Cuadro Marco grande Izq").assertIsDisplayed()
+        assertTrue(Wall.pending.isEmpty())
+    }
+
+    @Test
+    fun lasPestanasCambianLoQueSeVeEnLaBandeja() = prueba {
+        abrir("wall")
+        assertTrue(hay("Mantén pulsada una imagen", parcial = true))
+
+        compose.onNodeWithText("Biblioteca").performClick()
+        esperar(5, "la biblioteca") { hay("Buscar en la biblioteca") }
+        assertTrue(hay("10 imágenes", parcial = true))
+        compose.onNodeWithText("Seleccionar").assertIsDisplayed()
+        compose.onNodeWithText("Añadir fotos").assertIsDisplayed()
+        assertTrue(hayDescripcion("Póster de ejemplo · ALPES"))
+
+        compose.onNodeWithText("Escenas").performClick()
+        esperar(5, "las escenas") { hay("Navidad") }
+        compose.onNodeWithText("Verano").assertIsDisplayed()
+        compose.onNodeWithText("Programada · 08:00 · todos los días").assertIsDisplayed()
+        compose.onNodeWithText("3 cuadro(s) · sin programar").assertIsDisplayed()
+        assertEquals(2, compose.onAllNodesWithText("Aplicar").fetchSemanticsNodes().size)
+
+        compose.onNodeWithText("En cuadros").performClick()
+        esperar(5, "la pestaña de lo guardado en los cuadros") { hay("Cargar") }
+
+        compose.onNodeWithText("Resultados (9)").performClick()
+        esperar(5, "los resultados") { hay("Mantén pulsada una imagen", parcial = true) }
+    }
+
+    // ------------------------------------------------------------ Ficha del cuadro y encuadre
+
+    @Test
+    fun enLaFichaDelCuadroSeEligeOtraImagenDeslizando() = prueba {
+        abrir("wall")
+        compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").performClick()
+        esperar(5, "la ficha del cuadro") { hay("Desliza para ver alternativas · 1 de 9") }
+        compose.onNodeWithText("2160x3060 · batería 100% · Bluetooth configurado").assertIsDisplayed()
+        compose.onNodeWithText("Elegida").assertIsNotEnabled()
+        compose.onNodeWithText("Enviar ahora a este cuadro").assertIsDisplayed()
+        compose.onNodeWithText("Anteriores en este cuadro (toca para volver a ponerla)").assertIsDisplayed()
+        compose.onNodeWithText("Despertar y comprobar").assertIsDisplayed()
+
+        // Deslizar el carrusel a la siguiente alternativa y quedarse con ella.
+        compose.onNodeWithTag("carrusel").performTouchInput { swipeLeft() }
+        esperar(10, "que el carrusel pase a la segunda imagen") { hay("Desliza para ver alternativas · 2 de 9") }
+        compose.onNodeWithText("Usar esta").assertIsEnabled().performClick()
+        esperar(15, "que la segunda imagen quede elegida") { hay("Elegida") && !Wall.busy }
+        val chosen = Wall.pending["demo-l"]
+        assertNotNull(chosen)
+        assertEquals("2160x3060 · Póster de ejemplo KIOTO", chosen!!.item.label)
+
+        compose.onNodeWithText("Cerrar").performClick()
+        esperar(5, "que se cierre la ficha") { !hay("Despertar y comprobar") }
+        compose.onNodeWithText("Enviar (1)").assertIsDisplayed()
+    }
+
+    @Test
+    fun elEncuadreSeAjustaConLosDedosYElFiltroSeRecuerda() = prueba {
+        abrir("wall")
+        compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").performClick()
+        esperar(5, "la ficha del cuadro") { hay("Encuadrar") }
+        compose.onNodeWithText("Encuadrar").performClick()
+        esperar(5, "el diálogo de encuadre") { hay("Encuadre para Marco grande Izq") }
+        assertTrue(hay("Imagen de 1200x1700; el cuadro es de 2160x3060.", parcial = true))
+        compose.onNodeWithText("Saturación +10 %").assertIsDisplayed()
+        compose.onNodeWithText("Contraste +10 %").assertIsDisplayed()
+        compose.onNodeWithText("Brillo 0 %").assertIsDisplayed()
+
+        // El botón de aceptar se ve entero (llegó a salir aplastado).
+        val density = Lab.ctx.resources.displayMetrics.density
+        val done = compose.onNodeWithText("Listo").assertIsDisplayed().fetchSemanticsNode().size
+        assertTrue("«Listo» mide ${done.height / density} dp de alto", done.height / density >= 36f)
+        assertTrue("«Listo» mide ${done.width / density} dp de ancho", done.width / density >= 200f)
+
+        // Pellizcar para ampliar y arrastrar para mover.
+        compose.onNodeWithTag("encuadre").performTouchInput {
+            pinch(
+                Offset(centerX - width * 0.05f, centerY),
+                Offset(centerX - width * 0.4f, centerY),
+                Offset(centerX + width * 0.05f, centerY),
+                Offset(centerX + width * 0.4f, centerY),
+            )
+        }
+        compose.onNodeWithTag("encuadre").performTouchInput { swipeLeft() }
+
+        // Quitar el filtro y aceptar.
+        compose.onNodeWithText("Sin filtro").performScrollTo().performClick()
+        esperar(5, "que los deslizadores vuelvan a cero") { hay("Saturación 0 %") && hay("Contraste 0 %") }
+        compose.onNodeWithText("Listo").performClick()
+        esperar(5, "que se cierre el encuadre") { !hay("Encuadre para Marco grande Izq") }
+
+        val p = Wall.pending["demo-l"]
+        assertNotNull(p)
+        assertTrue("Zoom tras pellizcar: ${p!!.zoom}", p.zoom > 2f)
+        assertTrue("Centro tras arrastrar: ${p.cx}", p.cx > 0.55f)
+        assertEquals(Look(1f, 1f, 0f), p.look)
+        // El último filtro usado es el punto de partida de la siguiente imagen.
+        assertEquals(1f, Store.load(Lab.ctx).lookSaturation, 0.0001f)
+        assertEquals(1f, Store.load(Lab.ctx).lookContrast, 0.0001f)
+    }
+
+    @Test
+    fun desdeLaFichaSeDespiertaYCompruebaUnCuadro() = prueba {
+        der.battery = 63
+        abrir("wall")
+        compose.onNodeWithContentDescription("Cuadro Marco grande Der").performClick()
+        esperar(5, "la ficha del cuadro") { hay("2160x3060 · batería 18% · Bluetooth configurado") }
+        compose.onNodeWithText("Despertar y comprobar").performClick()
+        esperar(30, "el resultado de la comprobación") { terminado("Marco grande Der: OK") }
+        assertEquals("Marco grande Der: OK · 2160x3060 · batería 63% · EL285TR1", Wall.status)
+        esperar(5, "la batería recién leída") { hay("2160x3060 · batería 63% · Bluetooth configurado") }
+        compose.onNodeWithText("Cerrar").performClick()
+        esperar(5, "la batería en la pared") { hay("63%") && !hay("batería baja 18%") }
+    }
+
+    // ------------------------------------------------------------ Enviar
+
+    @Test
+    fun enviarDesdeLaParedLlevaLaImagenAlCuadro() = prueba {
+        abrir("wall")
+        compose.onNodeWithText("Enviar (1)").performClick()
+        esperar(90, "que termine el envío") { terminado("Enviadas") }
+
+        assertEquals("Enviadas 1. $enviadasTodas", Wall.status)
+        assertFalse(Wall.error)
+        compose.onNodeWithText("Enviadas 1. $enviadasTodas").assertIsDisplayed()
+        assertEquals(1, izq.uploads().size)
+        assertEquals(1, izq.shows().size)
+        assertEquals(Pair(2160, 3060), Img.medida(izq.enPantalla()))
+        assertTrue("Los demás cuadros no reciben nada", peq.uploads().isEmpty() && der.uploads().isEmpty())
+        esperar(5, "que desaparezca el botón de enviar") { !hay("Enviar (1)") }
+        compose.onNodeWithContentDescription("Cuadro Marco grande Izq").assertIsDisplayed()
+    }
+
+    @Test
+    fun unEnvioEnCursoSePuedeCancelar() = prueba {
+        izq.uploadDelayMs = 4000L
+        abrir("wall")
+        compose.onNodeWithText("Enviar (1)").performClick()
+        esperar(20, "el botón de cancelar") { hay("Cancelar") }
+        compose.onNodeWithText("Cancelar").performClick()
+        esperar(60, "que la tarea quede cancelada") { Wall.status == "Cancelado." && !Wall.busy }
+
+        assertTrue("El cuadro no llega a cambiar de imagen", izq.shows().isEmpty())
+        assertEquals("", izq.shown)
+        assertTrue("La propuesta sigue ahí para volver a intentarlo", Wall.pending.containsKey("demo-l"))
+        compose.onNodeWithText("Enviar (1)").assertIsDisplayed().assertIsEnabled()
+    }
+
+    @Test
+    fun unaPeticionEscritaBuscaProponeYEnvia() = prueba {
+        val colors = listOf(
+            Img.ROJO, Img.AZUL, Img.VERDE, Img.AMARILLO, Img.MAGENTA, Img.CIAN, Img.NEGRO, Img.BLANCO, Img.ROJO, Img.AZUL,
+        )
+        nube.results = colors.mapIndexed { i, c -> nube.lisa("p$i", 1080, 1530, c, "Dune poster $i") }
+        nube.verdicts = listOf(Veredicto(true, 9), Veredicto(true, 8))
+        // En la demostración los cuadros son: 0 el pequeño, 1 el grande izquierdo y 2 el grande derecho.
+        nube.order = "{\"mode\":\"search\",\"query\":\"dune official poster\",\"prompt\":\"\",\"frames\":[1,2],\"split\":false}"
+        abrir("wall")
+
+        compose.onNode(hasSetTextAction()).performTextInput("pon un póster de Dune en los dos marcos grandes")
+        compose.onNodeWithContentDescription("Enviar la petición").assertIsEnabled().performClick()
+        esperar(90, "que llegue la propuesta") { Wall.results.size == 10 && terminado("Propuesta lista") }
+
+        compose.onNodeWithText("Resultados (10)").assertIsDisplayed()
+        assertEquals(setOf("demo-l", "demo-r"), Wall.pending.keys)
+        compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Cuadro Marco grande Der, con imagen pendiente de enviar").assertIsDisplayed()
+        assertEquals("dune official poster", nube.last("serper").json!!.getString("q"))
+        assertEquals("demo", nube.last("orden").query["key"])
+
+        compose.onNodeWithText("Enviar (2)").assertIsDisplayed().performClick()
+        esperar(120, "que termine el envío") { terminado("Enviadas") }
+
+        assertEquals("Enviadas 2. $enviadasTodas", Wall.status)
+        Img.exigir("Cuadro izquierdo: la mejor valorada", Img.ROJO, centro(izq))
+        Img.exigir("Cuadro derecho: la segunda", Img.AZUL, centro(der))
+        assertEquals(Pair(2160, 3060), Img.medida(izq.enPantalla()))
+        assertTrue(peq.uploads().isEmpty())
+        assertTrue(Wall.pending.isEmpty())
+    }
+
+    // ------------------------------------------------------------ Escenas
+
+    @Test
+    fun unaEscenaSeAplicaDesdeSuPestanaOPidiendolaPorSuNombre() = prueba {
+        abrir("scenes")
+        esperar(5, "las escenas") { hay("Navidad") }
+
+        // «Navidad» es la primera de la lista y tiene los dos cuadros grandes.
+        compose.onAllNodesWithText("Aplicar")[0].performClick()
+        esperar(120, "que se aplique la escena") { terminado("Enviadas") }
+        assertEquals("Enviadas 2. $enviadasTodas", Wall.status)
+        assertEquals(1, izq.uploads().size)
+        assertEquals(1, der.uploads().size)
+        assertTrue(peq.uploads().isEmpty())
+
+        // Por su nombre, escrito o dictado. «Verano» incluye también el cuadro pequeño.
+        compose.onNode(hasSetTextAction()).performTextInput("pon la escena verano")
+        compose.onNodeWithContentDescription("Enviar la petición").performClick()
+        esperar(120, "que se aplique la escena pedida por su nombre") { terminado("Enviadas 3") }
+        assertEquals(1, peq.uploads().size)
+        assertEquals(2, izq.uploads().size)
+        assertEquals(Pair(1200, 1600), Img.medida(peq.enPantalla()))
+    }
+
+    @Test
+    fun laParedSeGuardaComoEscenaYSeProgramaSuHora() = prueba {
+        abrir("wall")
+        compose.onNodeWithText("Guardar escena").performClick()
+        esperar(5, "el diálogo para nombrar la escena") { hay("Nombre (p. ej. Navidad)") }
+        compose.onNodeWithText("Guardar").assertIsNotEnabled()
+        compose.onNodeWithText("Nombre (p. ej. Navidad)").performTextInput("Otoño")
+        compose.onNodeWithText("Guardar").assertIsEnabled().performClick()
+        esperar(5, "la confirmación") { hay("Escena «Otoño» guardada.") }
+        val saved = Scenes.list(Lab.ctx).firstOrNull { it.name == "Otoño" }
+        assertNotNull(saved)
+        assertEquals(listOf("demo-l"), saved!!.entries.map { it.frameId })
+
+        compose.onNodeWithText("Escenas").performClick()
+        esperar(5, "la escena nueva en la lista") { hay("Otoño") }
+
+        // Programarla lejos de la hora actual, para que no se dispare durante la prueba.
+        val cal = Calendar.getInstance()
+        cal.add(Calendar.HOUR_OF_DAY, 6)
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val minute = cal.get(Calendar.MINUTE)
+        val time = "%02d:%02d".format(hour, minute)
+        // Por orden alfabético: Navidad, Otoño, Verano.
+        compose.onAllNodesWithContentDescription("Programar la escena")[1].performScrollTo().performClick()
+        esperar(5, "el diálogo de programación") { hay("Programar «Otoño»") }
+        compose.onNodeWithText("Hora (HH:MM)").performTextReplacement(time)
+        compose.onNodeWithText("Fines de semana").performClick()
+        compose.onNodeWithText("Guardar").performClick()
+        esperar(5, "la programación en la lista") { hay("Programada · $time · fines de semana") }
+        assertEquals(Schedule(saved.id, hour, minute, "weekend"), Schedules.load(Lab.ctx).first { it.sceneId == saved.id })
+    }
+
+    // ------------------------------------------------------------ Biblioteca
+
+    @Test
+    fun unaImagenDeLaBibliotecaSePoneEnUnCuadroOSeBorra() = prueba {
+        abrir("library")
+        esperar(5, "la biblioteca") { hay("10 imágenes", parcial = true) }
+
+        compose.onNodeWithContentDescription("Póster de ejemplo · KIOTO").performClick()
+        esperar(5, "la ficha de la imagen") { hay("Poner en Marco grande Der") }
+        compose.onNodeWithText("Poner en Marco grande Der").performScrollTo().performClick()
+        esperar(20, "que quede pendiente en el cuadro derecho") { Wall.pending.containsKey("demo-r") && !Wall.busy }
+        assertEquals("Póster de ejemplo · KIOTO", Wall.pending["demo-r"]!!.item.label)
+        compose.onNodeWithText("Enviar (2)").assertIsDisplayed()
+        assertTrue(Wall.status.startsWith("Pendiente en Marco grande Der."))
+
+        compose.onNodeWithContentDescription("Póster de ejemplo · SELVA").performClick()
+        esperar(5, "la ficha de la imagen") { hay("Borrar de la biblioteca") }
+        compose.onNodeWithText("Borrar de la biblioteca").performClick()
+        esperar(5, "que la biblioteca tenga una imagen menos") { hay("9 imágenes", parcial = true) }
+        assertEquals(9, Gallery.list(Lab.ctx).size)
+        assertFalse(hayDescripcion("Póster de ejemplo · SELVA"))
+    }
+
+    @Test
+    fun unaPanoramicaDeLaBibliotecaSeReparteEntreLosDosGrandes() = prueba {
+        abrir("library")
+        esperar(5, "la biblioteca") { hay("Seleccionar") }
+        compose.onNodeWithText("Limpiar").performClick()
+        esperar(5, "la pared sin propuesta") { Wall.pending.isEmpty() }
+
+        // El buscador de la biblioteca deja solo lo que coincide.
+        compose.onNodeWithText("Buscar en la biblioteca").performTextInput("panor")
+        esperar(5, "que solo quede la panorámica") { hayDescripcion("Panorámica de ejemplo") && !hayDescripcion("Póster de ejemplo · ALPES") }
+
+        compose.onNodeWithContentDescription("Panorámica de ejemplo").performClick()
+        esperar(5, "la ficha de la imagen") { hay("Como una ventana (respeta el hueco)") }
+        assertTrue(hay("Repartir entre Marco grande Izq y Marco grande Der (para imágenes apaisadas)"))
+        compose.onNodeWithText("Como una ventana (respeta el hueco)").performScrollTo().performClick()
+        esperar(20, "que la imagen quede repartida") { Wall.pending.size == 2 && !Wall.busy }
+        assertTrue(Wall.status.startsWith("Repartida entre Marco grande Izq y Marco grande Der."))
+        compose.onNodeWithText("Enviar (2)").assertIsDisplayed()
+
+        // El encuadre de una imagen repartida se ajusta en conjunto.
+        val before = Wall.pending["demo-l"]!!.cx
+        compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").performClick()
+        esperar(5, "la ficha del cuadro") { hay("Encuadrar") }
+        compose.onNodeWithText("Encuadrar").performClick()
+        esperar(5, "el encuadre conjunto") { hay("Encuadre conjunto") }
+        compose.onNodeWithText("Quitar hueco (mitades seguidas)").assertIsDisplayed()
+        compose.onNodeWithTag("reparto").performTouchInput { swipeRight() }
+        compose.onNodeWithText("Listo").performClick()
+        esperar(5, "que se cierre el encuadre conjunto") { !hay("Encuadre conjunto") }
+        val left = Wall.pending["demo-l"]!!
+        val right = Wall.pending["demo-r"]!!
+        assertTrue("La ventana conjunta se movió: ${left.cx} frente a $before", left.cx < before - 0.01f)
+        assertEquals(left.zoom, right.zoom, 0.0001f)
+        assertEquals(left.split, right.split)
+        assertTrue(right.cx > left.cx)
+
+        compose.onNodeWithText("Enviar (2)").performClick()
+        esperar(120, "que termine el envío") { terminado("Enviadas") }
+        assertEquals("Enviadas 2. $enviadasTodas", Wall.status)
+        assertEquals(Pair(2160, 3060), Img.medida(izq.enPantalla()))
+        assertEquals(Pair(2160, 3060), Img.medida(der.enPantalla()))
+        assertTrue(peq.uploads().isEmpty())
+    }
+
+    @Test
+    fun unasFotosDeLaBibliotecaSeConviertenEnRotacion() = prueba {
+        abrir("library")
+        esperar(5, "la biblioteca") { hay("Seleccionar") }
+        compose.onNodeWithText("Seleccionar").performClick()
+        compose.onNodeWithContentDescription("Póster de ejemplo · ALPES").performClick()
+        compose.onNodeWithContentDescription("Póster de ejemplo · KIOTO").performClick()
+        esperar(5, "el botón de rotación") { hay("Rotación (2)") }
+        compose.onNodeWithText("Borrar (2)").assertIsDisplayed()
+
+        compose.onNodeWithText("Rotación (2)").performClick()
+        esperar(5, "las opciones de la rotación") { hay("Rotación de 2 fotos") }
+        compose.onNodeWithText("Cambiar cada (horas)").performTextReplacement("3")
+        compose.onNodeWithText("Crear rotación").assertIsEnabled().performClick()
+        esperar(150, "que la rotación quede en marcha") { terminado("Rotación en marcha") }
+
+        assertEquals(
+            "Rotación en marcha en Cuadro pequeño, Marco grande Izq, Marco grande Der: 2 fotos, cambio cada 3 h. La hace el propio cuadro.",
+            Wall.status,
+        )
+        for (f in listOf(peq, izq, der)) {
+            assertEquals("${f.name}: modo rotación", 1, f.playType)
+            assertEquals("rotacion", f.playGallery)
+            assertEquals(10800, f.playSeconds)
+            assertEquals(2, f.uploads().size)
+            assertTrue(f.uploads().all { it.query["gallery"] == "rotacion" })
+            assertEquals(Pair(f.width, f.height), Img.medida(f.files["/gallerys/rotacion/r_000.jpg"]!!))
+        }
+        assertEquals("El encuadre automático consulta a la IA una vez", "revision:2", nube.last("revision").note)
+    }
+
+    // ------------------------------------------------------------ Compartir desde otra app
+
+    @Test
+    fun unaFotoCompartidaDesdeOtraAppSePoneEnUnCuadro() = prueba {
+        // La app ya está configurada (los cuadros de la demostración) y sin nada pendiente.
+        Demo.apply(Lab.ctx, "wall", direcciones())
+        Wall.pending = emptyMap()
+        val intent = Intent(Lab.ctx, MainActivity::class.java)
+        intent.action = Intent.ACTION_SEND
+        intent.type = "image/jpeg"
+        intent.putExtra(Intent.EXTRA_STREAM, fotoDelSistema(Img.liso(900, 1200, Img.MAGENTA)))
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+        escenario = ActivityScenario.launch(intent)
+        esperar(30, "que se abra la ficha de la foto recibida") { hay("Poner en Marco grande Izq") }
+
+        assertEquals("1 imagen(es) añadidas a la biblioteca. Elige en qué cuadro ponerla.", Wall.status)
+        assertTrue(Gallery.list(Lab.ctx).any { it.label == "Compartida" })
+        compose.onNodeWithText("Poner en Marco grande Izq").performScrollTo().performClick()
+        esperar(20, "que quede pendiente en el cuadro") { Wall.pending.containsKey("demo-l") && !Wall.busy }
+        assertEquals("Compartida", Wall.pending["demo-l"]!!.item.label)
+
+        compose.onNodeWithText("Enviar (1)").performClick()
+        esperar(90, "que termine el envío") { terminado("Enviadas") }
+        assertEquals("Enviadas 1. $enviadasTodas", Wall.status)
+        Img.exigir("La foto compartida, en el cuadro", Img.MAGENTA, centro(izq))
+    }
+
+    // ------------------------------------------------------------ Configuración
+
+    @Test
+    fun elPrimerArranqueGuiaHaciaLaConfiguracion() = prueba {
+        abrir()
+        assertTrue(hay("Dar de alta los cuadros: ⚙ → Cuadros → Detectar cuadros."))
+        assertTrue(hay("Clave de Gemini, para entender lo que pides y generar imágenes."))
+        assertTrue(hay("Clave de Serper, para buscar imágenes en internet."))
+        assertTrue(hay("Pide algo abajo, por voz o escrito", parcial = true))
+
+        // Pedir algo sin cuadros no se queda colgado: se explica qué falta.
+        compose.onNode(hasSetTextAction()).performTextInput("un póster de Alien")
+        compose.onNodeWithContentDescription("Enviar la petición").performClick()
+        esperar(30, "el aviso de que faltan los cuadros") { hay("Error: Primero da de alta los cuadros") && !Wall.busy }
+        assertTrue(Wall.error)
+
+        // El aviso lleva a la configuración, por la pestaña de los cuadros.
+        compose.onNodeWithText("Configurar").performClick()
+        esperar(5, "la configuración") { hay("Detectar cuadros") }
+        compose.onNodeWithText("Añadir a mano").assertIsDisplayed()
+        compose.onNodeWithText("← Volver").assertIsDisplayed()
+    }
+
+    @Test
+    fun seDaDeAltaUnCuadroAManoYSeComprueba() = prueba {
+        peq.battery = 58
+        abrir()
+        compose.onNodeWithContentDescription("Configuración").performClick()
+        esperar(5, "la configuración") { hay("Añadir a mano") }
+        compose.onNodeWithText("Añadir a mano").performClick()
+        esperar(5, "el diálogo del cuadro") { hay("MAC Bluetooth") }
+        compose.onNodeWithText("Nombre (p. ej. Izquierda)").performTextInput("Salón")
+        compose.onNodeWithText("IP").performTextInput(peq.address)
+        compose.onNodeWithText("Guardar").assertIsEnabled().performClick()
+        esperar(5, "que el cuadro aparezca en la lista") { hay("IP ${peq.address} · BLE —") }
+        assertTrue(hay("2160x3060 (por defecto) · batería —"))
+
+        compose.onNodeWithText("Probar").performClick()
+        esperar(40, "el resultado de la comprobación") { hay("Salón: OK · 1200x1600 · batería 58% · EL285TR1") }
+        esperar(5, "las medidas leídas del cuadro") { hay("1200x1600 (leído del cuadro) · batería 58%") }
+        val saved = Store.load(Lab.ctx).frames.single()
+        assertEquals("Salón", saved.name)
+        assertEquals(peq.address, saved.ip)
+        assertEquals(1200, saved.width)
+        assertEquals(1600, saved.height)
+
+        compose.onNodeWithText("← Volver").performClick()
+        esperar(5, "la pared con el cuadro nuevo") { hayDescripcion("Cuadro Salón") }
+        assertTrue(hay("sin Bluetooth"))
+    }
+
+    @Test
+    fun laConfiguracionEnsenaCuadrosAjustesYRegistro() = prueba {
+        abrir("wall")
+        Store.log(Lab.ctx, "línea de prueba en el registro")
+        compose.onNodeWithContentDescription("Configuración").performClick()
+        esperar(5, "la pantalla de configuración") { hay("← Volver") }
+        // Con cuadros ya dados de alta se abre por los ajustes.
+        assertTrue(hay("Clave de Gemini API (interpretar y generar)"))
+        assertTrue(hay("Comprobar clave de Gemini"))
+
+        compose.onNodeWithText("Cuadros").performClick()
+        esperar(5, "la lista de cuadros") { hay("Detectar cuadros") }
+        assertTrue(hay("IP ${izq.address} · BLE DA:13:09:00:00:02"))
+        assertTrue(hay("2160x3060 (leído del cuadro) · batería 100%"))
+
+        compose.onNodeWithText("Log").performClick()
+        esperar(5, "el registro") { hay("Copiar todo") }
+        assertTrue(hay("línea de prueba en el registro", parcial = true))
+
+        compose.onNodeWithText("← Volver").performClick()
+        esperar(5, "la pared") { hay("Cuadros Vivos") }
+        compose.onNodeWithText("Enviar (1)").assertIsDisplayed()
+    }
+
+    @Test
+    fun seAvisaCuandoHayUnaVersionNueva() = prueba {
+        nube.release = 99999
+        abrir("wall")
+        esperar(30, "el aviso de versión nueva") { hay("Hay una versión nueva (compilación 99999)") }
+        compose.onNodeWithText("Actualizar").assertIsDisplayed()
+    }
+}

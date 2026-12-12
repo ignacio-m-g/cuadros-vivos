@@ -28,6 +28,16 @@ object ImageSearch {
     private const val MAX_BYTES = 40L * 1024L * 1024L
     private const val MIN_COVERAGE = 0.3
 
+    const val DEFAULT_SERPER_URL = "https://google.serper.dev/images"
+    const val DEFAULT_BRAVE_URL = "https://api.search.brave.com/res/v1/images/search"
+
+    /** Direcciones de los buscadores. Solo se cambian en las pruebas. */
+    @Volatile
+    var serperUrl: String = DEFAULT_SERPER_URL
+
+    @Volatile
+    var braveUrl: String = DEFAULT_BRAVE_URL
+
     /** Palabras en el título que suelen indicar foto de producto y no la obra limpia. */
     private val suspicious = listOf(
         "unboxing", "mockup", "mock-up", "framed", "in frame", "on wall", "t-shirt", "shirt", "mug",
@@ -48,7 +58,7 @@ object ImageSearch {
         val payload = JSONObject().put("q", query).put("num", 100)
         if (large) payload.put("tbs", if (tall) "isz:l,iar:t" else "isz:l,iar:w")
         val req = Request.Builder()
-            .url("https://google.serper.dev/images")
+            .url(serperUrl)
             .header("X-API-KEY", apiKey.trim())
             .post(payload.toString().toRequestBody("application/json".toMediaType()))
             .build()
@@ -71,7 +81,7 @@ object ImageSearch {
     }
 
     fun searchBrave(apiKey: String, query: String): List<Candidate> {
-        val url = "https://api.search.brave.com/res/v1/images/search".toHttpUrl().newBuilder()
+        val url = braveUrl.toHttpUrl().newBuilder()
             .addQueryParameter("q", query)
             .addQueryParameter("count", "100")
             .addQueryParameter("safesearch", "strict")

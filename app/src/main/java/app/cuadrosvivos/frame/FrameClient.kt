@@ -13,8 +13,14 @@ import java.util.concurrent.TimeUnit
 /** Cliente de la API HTTP local del cuadro (openapi.yaml del componente oficial). */
 class FrameClient(private val ip: String) {
 
+    /** Dirección base del cuadro. Admite la IP sola (puerto 80) o "host:puerto". */
     private fun url(path: String): HttpUrl.Builder {
-        return HttpUrl.Builder().scheme("http").host(ip.trim()).addPathSegments(path)
+        val address = ip.trim()
+        val colon = address.lastIndexOf(':')
+        val port = if (colon > 0 && address.indexOf(':') == colon) address.substring(colon + 1).toIntOrNull() else null
+        val builder = HttpUrl.Builder().scheme("http")
+        if (port != null) builder.host(address.substring(0, colon)).port(port) else builder.host(address)
+        return builder.addPathSegments(path)
     }
 
     /** GET /deviceInfo; null si el cuadro no responde (dormido o fuera de la red). */

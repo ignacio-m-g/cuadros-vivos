@@ -41,15 +41,34 @@ jobs:
           name: POC (última compilación)
           body: ${{ env.CODE }}
           files: cuadros-vivos.apk
-      # Capturas automáticas en emulador, para revisar el diseño sin un móvil delante.
+      # Batería de pruebas: se compila aparte para que un fallo suyo no impida publicar el APK.
+      - name: Compilar pruebas
+        id: testbuild
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon assembleDebugAndroidTest -PbuildNumber=$GITHUB_RUN_NUMBER 2>&1 | tee test-build.log
+          touch test-build.ok
+      - name: Publicar errores de compilación de las pruebas
+        if: steps.testbuild.outcome == 'failure'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          { echo "PRUEBAS run $GITHUB_RUN_NUMBER sha $GITHUB_SHA"; grep -E "^e: |error:|FAILED|What went wrong" -A2 test-build.log | head -200; } > errs.txt
+          gh release view buildlog >/dev/null 2>&1 || gh release create buildlog --prerelease --title "Registro de compilación" --notes "-"
+          gh release edit buildlog --notes-file errs.txt
+      # Capturas automáticas y pruebas en emulador, para revisar la app sin un móvil delante.
       - name: Activar KVM
         continue-on-error: true
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Capturas en emulador
+      - name: Capturas y pruebas en emulador
         continue-on-error: true
+        timeout-minutes: 50
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -58,8 +77,8 @@ jobs:
           profile: pixel_7
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
-          script: bash scripts/screens.sh
-      - name: Publicar capturas
+          script: bash scripts/emulator.sh
+      - name: Publicar capturas y resultados
         continue-on-error: true
         run: |
           cd shots
@@ -67,6 +86,6 @@ jobs:
           git config user.name "github-actions"
           git config user.email "actions@github.com"
           git add -A
-          git commit -q -m "Capturas de la compilación $CODE"
+          git commit -q -m "Capturas y pruebas de la compilación $CODE"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" screens
 

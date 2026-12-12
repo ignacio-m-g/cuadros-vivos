@@ -13,7 +13,10 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 100 + ((project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 0)
-        versionName = "0.19-poc"
+        versionName = "0.20-poc"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Ninguna prueba debe quedarse colgada: a los tres minutos se da por fallida.
+        testInstrumentationRunnerArguments["timeout_msec"] = "180000"
     }
 
     signingConfigs {
@@ -41,6 +44,11 @@ android {
     buildFeatures {
         compose = true
     }
+    packaging {
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
 }
 
 dependencies {
@@ -55,4 +63,14 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // Batería de pruebas: se ejecuta en el emulador de la compilación, contra cuadros y servicios simulados.
+    androidTestImplementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core-ktx:1.6.1")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+    androidTestImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }

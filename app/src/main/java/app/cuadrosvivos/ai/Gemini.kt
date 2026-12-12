@@ -31,7 +31,11 @@ class ApiException(val code: Int, message: String) : IOException(message)
 
 /** Gemini por REST: interpreta la orden de voz y genera imágenes. */
 object Gemini {
-    private const val BASE = "https://generativelanguage.googleapis.com/v1beta"
+    const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+    /** Dirección de la API. Solo se cambia en las pruebas, para usar un servidor simulado. */
+    @Volatile
+    var baseUrl: String = DEFAULT_BASE_URL
 
     // Interpretar debe ser rápido: si tarda más, se corta y se usa el intérprete local.
     private val textHttp = OkHttpClient.Builder()
@@ -59,7 +63,7 @@ object Gemini {
     }
 
     private fun call(client: OkHttpClient, key: String, model: String, body: JSONObject): JSONObject {
-        val url = "$BASE/models/${model.trim()}:generateContent"
+        val url = "$baseUrl/models/${model.trim()}:generateContent"
         val req = Request.Builder()
             .url(url)
             .header("x-goog-api-key", key.trim())
@@ -86,7 +90,7 @@ object Gemini {
     /** Lista los modelos que admite la clave y corrige los configurados si no existen. */
     fun checkModels(cfg: Config): ModelCheck {
         val req = Request.Builder()
-            .url("$BASE/models?pageSize=1000")
+            .url("$baseUrl/models?pageSize=1000")
             .header("x-goog-api-key", cfg.geminiKey.trim())
             .build()
         val names = ArrayList<String>()
@@ -229,8 +233,14 @@ Devuelve solo un array JSON con un objeto por imagen, con estos campos:
     /** Intérprete de reserva, sin IA: palabras clave y nombres de cuadro. */
     fun parseLocally(cfg: Config, spoken: String): Order {
         val text = spoken.lowercase()
-        val generateWords = listOf("genera", "generar", "crea ", "crear", "créa", "dibuja", "inventa", "con ia", "inteligencia artificial")
-        val mode = if (generateWords.any { text.contains(it) }) "generate" else "search"
+        // Por palabras completas: «vista general» o «recrea» no deben tomarse por «genera» o «crea».
+        val words = text.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+        val generateVerbs = setOf(
+            "genera", "generar", "genérame", "generame", "crea", "crear", "créa", "créame", "creame",
+            "dibuja", "dibujar", "dibújame", "dibujame", "inventa", "inventar", "invéntate", "inventate",
+        )
+        val withAi = words.zipWithNext().any { it.first == "con" && it.second == "ia" } || text.contains("inteligencia artificial")
+        val mode = if (withAi || words.any { generateVerbs.contains(it) }) "generate" else "search"
 
         val indexes = ArrayList<Int>()
         cfg.frames.forEachIndexed { i, f ->

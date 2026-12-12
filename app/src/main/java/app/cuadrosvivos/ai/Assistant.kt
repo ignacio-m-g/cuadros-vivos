@@ -540,7 +540,8 @@ object Assistant {
         }
         val ok = results.filter { it.second > 0 }
         if (ok.isEmpty()) throw IOException("Ningún cuadro aceptó la rotación. Mira ⚙ → Log.")
-        val every = if (hours >= 1f) "${hours.toString().removeSuffix(".0")} h" else "${(hours * 60f).toInt()} min"
+        // Se informa del intervalo real: por debajo de cinco minutos el cuadro no rota.
+        val every = if (hours >= 1f) "${hours.toString().removeSuffix(".0")} h" else "${seconds / 60} min"
         "Rotación en marcha en ${ok.joinToString(", ") { it.first }}: ${ok[0].second} fotos, cambio cada $every. La hace el propio cuadro."
     }
 

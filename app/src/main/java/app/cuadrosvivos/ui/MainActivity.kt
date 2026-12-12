@@ -119,6 +119,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -237,7 +238,10 @@ class MainActivity : ComponentActivity() {
         handleShared(intent)
         // Modo demostración para las capturas automáticas; solo en emulador.
         val demo = intent?.getStringExtra("demo")
-        if (demo != null && Demo.isEmulator()) Demo.apply(applicationContext, demo)
+        if (demo != null && Demo.isEmulator()) {
+            val hosts = (intent?.getStringExtra("demoHosts") ?: "").split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            Demo.apply(applicationContext, demo, hosts)
+        }
         setContent {
             AppTheme {
                 Root()
@@ -1499,6 +1503,7 @@ fun AdjustDialog(
                                 .width(fitWidth)
                                 .height(fitWidth / aspect)
                                 .border(1.dp, MaterialTheme.colorScheme.outline)
+                                .testTag("encuadre")
                                 .pointerInput(Unit) {
                                     detectTransformGestures { _, pan, zoomChange, _ ->
                                         val z = (zoom * zoomChange).coerceIn(1f, 5f)
@@ -1595,7 +1600,7 @@ fun FrameSheet(
                         "Desliza para ver alternativas · ${pagerState.currentPage + 1} de ${list.size}",
                         style = MaterialTheme.typography.labelMedium,
                     )
-                    HorizontalPager(state = pagerState, modifier = Modifier.weight(1f).fillMaxWidth()) { page ->
+                    HorizontalPager(state = pagerState, modifier = Modifier.weight(1f).fillMaxWidth().testTag("carrusel")) { page ->
                         val item = list[page]
                         val full = item.full
                         val source = if (full != null && full.exists()) full else item.thumb
@@ -1811,6 +1816,7 @@ fun SplitAdjustDialog(
                         Row(
                             Modifier
                                 .fillMaxWidth()
+                                .testTag("reparto")
                                 .pointerInput(Unit) {
                                     detectTransformGestures { _, pan, zoomChange, _ ->
                                         val scaled = Assistant.splitCenters(frameAspect, imageAspect, gap, center, zoom * zoomChange)
