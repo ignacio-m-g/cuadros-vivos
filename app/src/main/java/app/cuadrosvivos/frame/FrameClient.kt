@@ -6,6 +6,7 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
@@ -63,7 +64,7 @@ class FrameClient(private val ip: String) {
     }
 
     /** POST /upload con show_now=1: sube el JPEG y lo muestra de inmediato. */
-    fun upload(jpeg: ByteArray, filename: String): Boolean {
+    fun upload(jpeg: ByteArray, filename: String, showNow: Boolean): Boolean {
         return try {
             val body = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
@@ -72,11 +73,68 @@ class FrameClient(private val ip: String) {
             val u = url("upload")
                 .addQueryParameter("filename", filename)
                 .addQueryParameter("gallery", GALLERY)
-                .addQueryParameter("show_now", "1")
+                .addQueryParameter("show_now", if (showNow) "1" else "0")
                 .build()
             http.newCall(Request.Builder().url(u).post(body).build()).execute().use { it.isSuccessful }
         } catch (e: Exception) {
             false
+        }
+    }
+
+    /** POST /show: muestra una imagen que ya está guardada en el cuadro. */
+    fun show(path: String): Boolean {
+        return try {
+            val payload = JSONObject().put("play_type", 0).put("image", path)
+            val body = payload.toString().toRequestBody("application/json".toMediaType())
+            http.newCall(Request.Builder().url(url("show").build()).post(body).build()).execute().use { it.isSuccessful }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** GET /gallery/list: nombres de las galerías guardadas en el cuadro. */
+    fun galleries(): List<String> {
+        return try {
+            http.newCall(Request.Builder().url(url("gallery/list").build()).build()).execute().use { resp ->
+                val text = resp.body?.string()
+                val out = ArrayList<String>()
+                if (resp.isSuccessful && text != null) {
+                    val arr = JSONArray(text)
+                    for (i in 0 until arr.length()) {
+                        val name = arr.optJSONObject(i)?.optString("name") ?: ""
+                        if (name.isNotBlank()) out.add(name)
+                    }
+                }
+                out
+            }
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /** GET /gallery: imágenes de una galería, como pares (nombre, fecha). */
+    fun images(gallery: String, limit: Int): List<Pair<String, Long>> {
+        return try {
+            val u = url("gallery")
+                .addQueryParameter("gallery_name", gallery)
+                .addQueryParameter("offset", "0")
+                .addQueryParameter("limit", limit.toString())
+                .build()
+            http.newCall(Request.Builder().url(u).build()).execute().use { resp ->
+                val text = resp.body?.string()
+                val out = ArrayList<Pair<String, Long>>()
+                if (resp.isSuccessful && text != null) {
+                    val data = JSONObject(text).optJSONArray("data") ?: JSONArray()
+                    for (i in 0 until data.length()) {
+                        val item = data.optJSONObject(i) ?: continue
+                        val name = item.optString("name")
+                        if (name.isNotBlank()) out.add(Pair(name, item.optLong("time", 0L)))
+                    }
+                }
+                out
+            }
+        } catch (e: Exception) {
+            emptyList()
         }
     }
 

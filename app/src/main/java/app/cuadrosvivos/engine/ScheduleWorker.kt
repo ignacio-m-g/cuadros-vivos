@@ -39,6 +39,7 @@ object Scheduler {
     }
 
     suspend fun runDue(ctx: Context) {
+        Looks.load(ctx)
         Schedules.markChecked(ctx)
         val cal = Calendar.getInstance()
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())

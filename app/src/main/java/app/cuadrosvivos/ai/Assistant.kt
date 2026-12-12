@@ -6,6 +6,8 @@ import app.cuadrosvivos.data.Frame
 import app.cuadrosvivos.data.Gallery
 import app.cuadrosvivos.data.Scene
 import app.cuadrosvivos.data.Store
+import app.cuadrosvivos.engine.Look
+import app.cuadrosvivos.engine.Looks
 import app.cuadrosvivos.engine.Renderer
 import app.cuadrosvivos.frame.Pusher
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +47,7 @@ data class Pending(
     val cy: Float,
     val zoom: Float,
     val split: SplitInfo? = null,
+    val look: Look = Looks.current,
 )
 
 /** Flujo: orden -> interpretación -> imágenes en la bandeja -> asignación a cuadros -> envío. */
@@ -365,7 +368,7 @@ object Assistant {
             val frame = pair.first
             val p = pair.second
             val jpeg = withContext(Dispatchers.Default) {
-                val bitmap = Renderer.fit(p.file, frame.targetWidth, frame.targetHeight, p.cx, p.cy, p.zoom)
+                val bitmap = Renderer.fit(p.file, frame.targetWidth, frame.targetHeight, p.cx, p.cy, p.zoom, p.look)
                 if (bitmap == null) {
                     null
                 } else {
@@ -388,18 +391,25 @@ object Assistant {
                 "Enviando a ${ready.firstOrNull()?.first?.name ?: "el cuadro"}… (si está dormido, puede tardar un minuto)"
             },
         )
+        // Fase 1: todos los cuadros despiertan y reciben su imagen, sin mostrarla todavía.
+        val staged = coroutineScope {
+            ready.map { t -> async { Pair(t, Pusher.stage(ctx, t.first, t.third)) } }.awaitAll()
+        }
+        // Fase 2: la orden de mostrar sale para todos a la vez, así repintan sincronizados.
+        if (staged.count { it.second != null } > 1) progress("Mostrando en todos los cuadros a la vez…")
         val results = coroutineScope {
-            ready.map { t ->
+            staged.map { entry ->
                 async {
-                    val ok = Pusher.push(ctx, t.first, t.third)
+                    val t = entry.first
+                    val name = entry.second
+                    val ok = name != null && Pusher.reveal(ctx, t.first, name, t.third)
                     active.remove(t.first.id)
                     onFrames(HashSet(active))
                     if (ok) {
-                        // Lo enviado también queda en la biblioteca (salvo escenas e historial).
+                        // Lo enviado también queda en la biblioteca (salvo escenas, historial y lo leído de los cuadros).
                         val path = t.second.file.path
-                        if (!path.contains("/scenes/") && !path.contains("/history/")) {
-                            Gallery.addCopy(ctx, t.second.file, t.second.item.label)
-                        }
+                        val own = path.contains("/scenes/") || path.contains("/history/") || t.second.file.name.startsWith("dev_")
+                        if (!own) Gallery.addCopy(ctx, t.second.file, t.second.item.label)
                     }
                     Pair(t.first.id, ok)
                 }
@@ -414,6 +424,42 @@ object Assistant {
             "Enviadas ${sent.size}; $failed no respondieron. Mira ⚙ → Log para el detalle."
         }
         return Pair(message, sent)
+    }
+
+    /**
+     * Trae las imágenes que ya están guardadas en los cuadros (las puestas con la app de
+     * BLOOMIN8) para poder reutilizarlas en cualquiera. Despierta los cuadros si hace falta.
+     */
+    suspend fun loadFromFrames(ctx: Context, progress: (String) -> Unit): List<TrayItem> = withContext(Dispatchers.IO) {
+        val cfg = Store.load(ctx)
+        progress("Despertando los cuadros y leyendo sus imágenes… (puede tardar un par de minutos)")
+        val perFrame = coroutineScope {
+            cfg.frames.map { frame ->
+                async {
+                    val out = ArrayList<TrayItem>()
+                    val entries = Pusher.listImages(ctx, frame)
+                        .filter { !it.first.substringAfterLast('/').startsWith("cv_") }
+                        .sortedByDescending { it.second }
+                        .take(24)
+                    for (entry in entries) {
+                        val safe = entry.first.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        val file = File(ctx.cacheDir, "dev_${frame.id.take(8)}_$safe")
+                        if (!file.exists() || file.length() == 0L) {
+                            val bytes = Pusher.fetch(frame, entry.first) ?: continue
+                            file.writeBytes(bytes)
+                        }
+                        if (Renderer.bounds(file) == null) {
+                            file.delete()
+                            continue
+                        }
+                        val name = entry.first.substringAfterLast('/')
+                        out.add(TrayItem(id = file.path, thumb = file, full = file, candidate = null, label = "${frame.name} · $name"))
+                    }
+                    out
+                }
+            }.awaitAll()
+        }
+        perFrame.flatten()
     }
 
     /** Convierte una escena guardada en envíos, emparejando cada imagen con su cuadro actual. */

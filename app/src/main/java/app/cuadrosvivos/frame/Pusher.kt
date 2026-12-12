@@ -140,7 +140,7 @@ object Pusher {
                 saveInfo(ctx, frame, info)
                 val client = FrameClient(frame.ip)
                 val filename = "cv_${System.currentTimeMillis() / 1000L}.jpg"
-                val ok = client.upload(jpeg, filename)
+                val ok = client.upload(jpeg, filename, true)
                 if (ok) {
                     if (frame.lastFile.isNotBlank()) client.delete(frame.lastFile)
                     Store.updateFrame(ctx, frame.id) { it.copy(lastFile = filename) }
@@ -154,4 +154,77 @@ object Pusher {
             }
         }
     }
+
+    /**
+     * Fase 1 del envío sincronizado: despierta el cuadro y le deja la imagen guardada sin
+     * mostrarla. Devuelve el nombre con que quedó, o null si no se pudo.
+     */
+    suspend fun stage(ctx: Context, frame: Frame, jpeg: ByteArray): String? = withContext(Dispatchers.IO) {
+        lockFor(frame.id).withLock {
+            val info = reach(ctx, frame)
+            if (info == null) {
+                Store.log(ctx, "${frame.name}: no responde")
+                null
+            } else {
+                saveInfo(ctx, frame, info)
+                val filename = "cv_${System.currentTimeMillis() / 1000L}_${frame.id.take(4)}.jpg"
+                if (FrameClient(frame.ip).upload(jpeg, filename, false)) {
+                    filename
+                } else {
+                    Store.log(ctx, "${frame.name}: fallo al subir la imagen")
+                    null
+                }
+            }
+        }
+    }
+
+    /**
+     * Fase 2: ordena mostrar la imagen ya subida. Como todos los cuadros la tienen lista, la
+     * orden llega a todos casi a la vez y repintan juntos. Si falla, se reenvía de forma directa.
+     */
+    suspend fun reveal(ctx: Context, frame: Frame, filename: String, jpeg: ByteArray): Boolean = withContext(Dispatchers.IO) {
+        lockFor(frame.id).withLock {
+            val client = FrameClient(frame.ip)
+            var ok = client.show("/gallerys/${FrameClient.GALLERY}/$filename")
+            if (!ok) {
+                Store.log(ctx, "${frame.name}: la orden de mostrar falló; se reenvía la imagen directamente")
+                val info = reach(ctx, frame)
+                ok = info != null && client.upload(jpeg, filename, true)
+            }
+            if (ok) {
+                val previous = Store.load(ctx).frames.firstOrNull { it.id == frame.id }?.lastFile ?: ""
+                if (previous.isNotBlank() && previous != filename) client.delete(previous)
+                Store.updateFrame(ctx, frame.id) { it.copy(lastFile = filename) }
+                thumbFile(ctx, frame.id).writeBytes(jpeg)
+                History.add(ctx, frame.id, jpeg)
+                Store.log(ctx, "${frame.name}: imagen mostrada (${jpeg.size / 1024} KB)")
+            } else {
+                Store.log(ctx, "${frame.name}: no se pudo mostrar la imagen")
+            }
+            ok
+        }
+    }
+
+    /** Imágenes guardadas en el cuadro (las que puso la app de BLOOMIN8), como (ruta, fecha). */
+    suspend fun listImages(ctx: Context, frame: Frame): List<Pair<String, Long>> = withContext(Dispatchers.IO) {
+        lockFor(frame.id).withLock {
+            val info = reach(ctx, frame)
+            val out = ArrayList<Pair<String, Long>>()
+            if (info == null) {
+                Store.log(ctx, "${frame.name}: no responde; no se pueden leer sus imágenes")
+            } else {
+                saveInfo(ctx, frame, info)
+                val client = FrameClient(frame.ip)
+                for (gallery in client.galleries()) {
+                    for (entry in client.images(gallery, 60)) {
+                        out.add(Pair("/gallerys/$gallery/${entry.first}", entry.second))
+                    }
+                }
+                Store.log(ctx, "${frame.name}: ${out.size} imágenes guardadas en el cuadro")
+            }
+            out
+        }
+    }
+
+    fun fetch(frame: Frame, path: String): ByteArray? = FrameClient(frame.ip).fetchImage(path)
 }

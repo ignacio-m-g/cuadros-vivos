@@ -25,6 +25,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -57,6 +58,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -70,6 +73,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -98,6 +102,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -106,12 +112,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -134,6 +142,8 @@ import app.cuadrosvivos.data.Schedule
 import app.cuadrosvivos.data.Schedules
 import app.cuadrosvivos.data.Scenes
 import app.cuadrosvivos.data.Store
+import app.cuadrosvivos.engine.Look
+import app.cuadrosvivos.engine.Looks
 import app.cuadrosvivos.engine.Renderer
 import app.cuadrosvivos.engine.Scheduler
 import app.cuadrosvivos.frame.History
@@ -220,6 +230,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         Scheduler.ensure(applicationContext)
+        Looks.load(applicationContext)
         handleShared(intent)
         // Modo demostración para las capturas automáticas; solo en emulador.
         val demo = intent?.getStringExtra("demo")
@@ -249,6 +260,8 @@ object Wall {
     var job: Job? = null
     /** Descarga en segundo plano de las candidatas a resolución completa. */
     var prefetch: Job? = null
+    /** Imágenes leídas de los propios cuadros (las puestas con la app de BLOOMIN8). */
+    var deviceItems by mutableStateOf(listOf<TrayItem>())
     /** Pantalla que debe abrirse en el modo demostración de las capturas automáticas. */
     var demo: String? = null
     /** Imagen recién compartida desde otra app, para abrir su ficha. */
@@ -598,9 +611,21 @@ fun WallScreen(
                     verticalAlignment = Alignment.Bottom,
                 ) {
                     val tallest = max(1, config.frames.maxOfOrNull { it.targetHeight } ?: 1)
+                    // Se reduce la escala hasta que todos los cuadros caben a lo ancho sin desplazar.
+                    val gaps = 18f * max(0, config.frames.size - 1)
+                    val available = LocalConfiguration.current.screenWidthDp - 24f - 36f - gaps
+                    var wallScale = 1f
+                    for (pass in 0 until 4) {
+                        var needed = 0f
+                        for (f in config.frames) {
+                            val h = (170f * f.targetHeight / tallest.toFloat()).coerceAtLeast(84f) * wallScale
+                            needed += max(h * f.targetWidth / f.targetHeight.toFloat(), 76f)
+                        }
+                        if (needed > available && needed > 0f) wallScale *= available / needed
+                    }
                     for (frame in config.frames) {
                         val relative = frame.targetHeight / tallest.toFloat()
-                        val tileHeight = (170f * relative).coerceAtLeast(84f).dp
+                        val tileHeight = ((170f * relative).coerceAtLeast(84f) * wallScale).dp
                         val hovered = dragItem != null && frameBounds[frame.id]?.contains(dragPos) == true
                         FrameTile(
                             ctx = ctx,
@@ -655,6 +680,7 @@ fun WallScreen(
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                         .clip(RoundedCornerShape(50))
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .horizontalScroll(rememberScrollState())
                         .padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
@@ -662,6 +688,7 @@ fun WallScreen(
                         if (Wall.results.isEmpty()) "Resultados" else "Resultados (${Wall.results.size})",
                         "Biblioteca",
                         "Escenas",
+                        "En cuadros",
                     )
                     names.forEachIndexed { i, name ->
                         val chosen = Wall.segment == i
@@ -675,7 +702,7 @@ fun WallScreen(
                                     if (i == 1) gallery = Gallery.list(ctx)
                                     if (i == 2) scenes = Scenes.list(ctx)
                                 }
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                                .padding(horizontal = 13.dp, vertical = 8.dp),
                             color = if (chosen) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.labelLarge,
                         )
@@ -721,6 +748,7 @@ fun WallScreen(
                                     libQuery, { libQuery = it },
                                     placeholder = { Text("Buscar en la biblioteca") },
                                     singleLine = true,
+                                    shape = RoundedCornerShape(28.dp),
                                     modifier = Modifier.weight(1f),
                                 )
                                 TextButton(onClick = {
@@ -765,7 +793,7 @@ fun WallScreen(
                                 used, selected, onLibraryTap, onDragStart, onDrag, onDragEnd,
                             )
                         }
-                        else -> SceneList(
+                        2 -> SceneList(
                             scenes = scenes,
                             schedules = schedules,
                             busy = Wall.busy,
@@ -784,6 +812,31 @@ fun WallScreen(
                                 }
                             },
                         )
+                        else -> Column {
+                            Row(
+                                Modifier.padding(start = 16.dp, end = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "Lo que ya tienen guardado los cuadros, puesto desde la app de BLOOMIN8.",
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                                TextButton(enabled = !Wall.busy, onClick = {
+                                    launchTask {
+                                        val loaded = Assistant.loadFromFrames(ctx) { Wall.status = it }
+                                        Wall.deviceItems = loaded
+                                        Wall.status = "${loaded.size} imágenes leídas de los cuadros."
+                                        reload()
+                                    }
+                                }) { Text(if (Wall.deviceItems.isEmpty()) "Cargar" else "Recargar") }
+                            }
+                            TrayGrid(
+                                Wall.deviceItems,
+                                "Pulsa «Cargar»: se despiertan los cuadros y se traen sus imágenes para reutilizarlas en cualquiera de ellos.",
+                                used, emptySet(), onOpen, onDragStart, onDrag, onDragEnd,
+                            )
+                        }
                     }
                 }
             }
@@ -941,6 +994,7 @@ fun WallScreen(
             defaultGap = Assistant.gapFraction(config, splitLeft),
             onChange = { a, b ->
                 Wall.pending = Wall.pending + Pair(splitLeft.id, a) + Pair(splitRight.id, b)
+                if (a.look != Looks.current) Looks.save(ctx, a.look)
             },
             onClose = { adjustFrameId = null },
         )
@@ -948,7 +1002,11 @@ fun WallScreen(
         AdjustDialog(
             frame = adjustFrame,
             pending = adjustPending,
-            onChange = { changed -> Wall.pending = Wall.pending + Pair(adjustFrame.id, changed) },
+            onChange = { changed ->
+                Wall.pending = Wall.pending + Pair(adjustFrame.id, changed)
+                // El último ajuste usado pasa a ser el punto de partida de la siguiente imagen.
+                if (changed.look != Looks.current) Looks.save(ctx, changed.look)
+            },
             onRemove = { Wall.pending = Wall.pending - adjustFrame.id },
             onUpscale = {
                 launchTask {
@@ -991,7 +1049,8 @@ fun WallScreen(
 
 /** Dibuja la parte de la imagen que se verá en el cuadro con el encuadre dado. */
 @Composable
-fun CropCanvas(bitmap: ImageBitmap, cx: Float, cy: Float, zoom: Float, modifier: Modifier) {
+fun CropCanvas(bitmap: ImageBitmap, cx: Float, cy: Float, zoom: Float, modifier: Modifier, look: Look? = null) {
+    val filter = if (look != null) ColorFilter.colorMatrix(ColorMatrix(look.matrix())) else null
     Canvas(modifier) {
         if (size.width > 1f && size.height > 1f) {
             val r = Renderer.cropRect(bitmap.width, bitmap.height, size.width / size.height, cx, cy, zoom)
@@ -1004,7 +1063,31 @@ fun CropCanvas(bitmap: ImageBitmap, cx: Float, cy: Float, zoom: Float, modifier:
                 srcOffset = IntOffset(left, top),
                 srcSize = IntSize(w, h),
                 dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+                colorFilter = filter,
             )
+        }
+    }
+}
+
+/** Deslizadores de saturación, contraste y brillo. */
+@Composable
+fun LookSliders(look: Look, onChange: (Look) -> Unit) {
+    val percent: (Float) -> String = { v ->
+        val p = (v * 100f).roundToInt()
+        if (p > 0) "+$p %" else "$p %"
+    }
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Saturación ${percent(look.saturation - 1f)}", modifier = Modifier.width(140.dp), style = MaterialTheme.typography.labelMedium)
+            Slider(look.saturation, { onChange(look.copy(saturation = it)) }, valueRange = 0f..2f, modifier = Modifier.weight(1f))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Contraste ${percent(look.contrast - 1f)}", modifier = Modifier.width(140.dp), style = MaterialTheme.typography.labelMedium)
+            Slider(look.contrast, { onChange(look.copy(contrast = it)) }, valueRange = 0.5f..1.5f, modifier = Modifier.weight(1f))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Brillo ${percent(look.brightness)}", modifier = Modifier.width(140.dp), style = MaterialTheme.typography.labelMedium)
+            Slider(look.brightness, { onChange(look.copy(brightness = it)) }, valueRange = -0.3f..0.3f, modifier = Modifier.weight(1f))
         }
     }
 }
@@ -1046,7 +1129,7 @@ fun FrameTile(
         ) {
             if (pending != null) {
                 val bitmap = remember(pending.file.path) { Renderer.preview(pending.file, 700)?.asImageBitmap() }
-                if (bitmap != null) CropCanvas(bitmap, pending.cx, pending.cy, pending.zoom, Modifier.fillMaxSize())
+                if (bitmap != null) CropCanvas(bitmap, pending.cx, pending.cy, pending.zoom, Modifier.fillMaxSize(), pending.look)
             } else {
                 val thumb = Pusher.thumbFile(ctx, frame.id)
                 val bitmap = remember(frame.id, thumb.lastModified(), tick) {
@@ -1064,8 +1147,10 @@ fun FrameTile(
         }
         Text(
             frame.name.ifBlank { "Cuadro" },
-            modifier = Modifier.padding(top = 8.dp),
-            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier.padding(top = 8.dp).width(maxOf(tileHeight * aspect, 76.dp)),
+            style = MaterialTheme.typography.labelMedium,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
         )
         val noBle = frame.bleMac.isBlank()
         val lowBattery = frame.battery in 0..20
@@ -1103,7 +1188,7 @@ fun TrayGrid(
     } else {
         Column {
             Text(
-                "Mantén pulsada una imagen y arrástrala a un cuadro, o tócala para verla.",
+                "Mantén pulsada una imagen para arrastrarla a un cuadro; tócala para ver opciones.",
                 Modifier.padding(horizontal = 16.dp),
                 style = MaterialTheme.typography.labelSmall,
             )
@@ -1217,35 +1302,41 @@ fun SceneList(
         }
         for (scene in scenes) {
             Card(Modifier.fillMaxWidth()) {
-                Row(
-                    Modifier.padding(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    for (entry in scene.entries.take(4)) {
-                        val bitmap = remember(entry.file.path) { Renderer.preview(entry.file, 200)?.asImageBitmap() }
-                        if (bitmap != null) {
-                            Image(
-                                bitmap = bitmap,
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.width(44.dp).height(62.dp),
+                Column(Modifier.padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 6.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        for (entry in scene.entries.take(4)) {
+                            val bitmap = remember(entry.file.path) { Renderer.preview(entry.file, 200)?.asImageBitmap() }
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.width(46.dp).height(65.dp).clip(RoundedCornerShape(6.dp)),
+                                )
+                            }
+                        }
+                        Column(Modifier.weight(1f).padding(start = 6.dp)) {
+                            Text(scene.name, style = MaterialTheme.typography.titleMedium)
+                            val schedule = schedules.firstOrNull { it.sceneId == scene.id }
+                            Text(
+                                if (schedule != null) "Programada · ${schedule.label}" else "${scene.entries.size} cuadro(s) · sin programar",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
-                    Column(Modifier.weight(1f)) {
-                        Text(scene.name, style = MaterialTheme.typography.titleSmall)
-                        val schedule = schedules.firstOrNull { it.sceneId == scene.id }
-                        if (schedule != null) {
-                            Text("⏰ ${schedule.label}", style = MaterialTheme.typography.labelSmall)
+                    Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(enabled = !busy, onClick = { onApply(scene) }) { Text("Aplicar") }
+                        TextButton(onClick = { onLoad(scene) }) { Text("Ver en pared") }
+                        Spacer(Modifier.weight(1f))
+                        IconButton(onClick = { onSchedule(scene) }) {
+                            Icon(Icons.Outlined.Schedule, contentDescription = "Programar la escena")
                         }
-                        Row {
-                            Button(enabled = !busy, onClick = { onApply(scene) }) { Text("Aplicar") }
-                            TextButton(onClick = { onLoad(scene) }) { Text("Ver en pared") }
-                        }
-                        Row {
-                            TextButton(onClick = { onSchedule(scene) }) { Text("Programar") }
-                            TextButton(onClick = { onDelete(scene) }) { Text("Borrar") }
+                        IconButton(onClick = { onDelete(scene) }) {
+                            Icon(Icons.Outlined.Delete, contentDescription = "Borrar la escena")
                         }
                     }
                 }
@@ -1323,9 +1414,10 @@ fun AdjustDialog(
     var cx by remember { mutableFloatStateOf(pending.cx) }
     var cy by remember { mutableFloatStateOf(pending.cy) }
     var zoom by remember { mutableFloatStateOf(pending.zoom) }
+    var look by remember { mutableStateOf(pending.look) }
     val aspect = frame.targetWidth / frame.targetHeight.toFloat()
     val done: () -> Unit = {
-        onChange(pending.copy(cx = cx, cy = cy, zoom = zoom))
+        onChange(pending.copy(cx = cx, cy = cy, zoom = zoom, look = look))
         onClose()
     }
 
@@ -1346,13 +1438,14 @@ fun AdjustDialog(
                     )
                 }
                 if (Wall.busy && Wall.status.isNotBlank()) Text(Wall.status, style = MaterialTheme.typography.bodySmall)
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    val fitWidth = minOf(maxWidth, maxHeight * aspect)
                     if (bitmap != null) {
                         CropCanvas(
                             bitmap, cx, cy, zoom,
                             Modifier
-                                .fillMaxHeight()
-                                .aspectRatio(aspect, matchHeightConstraintsFirst = true)
+                                .width(fitWidth)
+                                .height(fitWidth / aspect)
                                 .border(1.dp, MaterialTheme.colorScheme.outline)
                                 .pointerInput(Unit) {
                                     detectTransformGestures { _, pan, zoomChange, _ ->
@@ -1367,11 +1460,13 @@ fun AdjustDialog(
                                         zoom = z
                                     }
                                 },
+                            look,
                         )
                     } else {
                         Text("No se puede previsualizar esta imagen.")
                     }
                 }
+                LookSliders(look) { look = it }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = {
                         onRemove()
@@ -1381,9 +1476,10 @@ fun AdjustDialog(
                         cx = pending.item.cx
                         cy = pending.item.cy
                         zoom = 1f
-                    }) { Text("Automático") }
+                    }) { Text("Centrar") }
+                    TextButton(onClick = { look = Look(1f, 1f, 0f) }) { Text("Sin filtro") }
                     TextButton(enabled = !Wall.busy, onClick = {
-                        onChange(pending.copy(cx = cx, cy = cy, zoom = zoom))
+                        onChange(pending.copy(cx = cx, cy = cy, zoom = zoom, look = look))
                         onUpscale()
                     }) { Text("Mejorar con IA") }
                     Spacer(Modifier.weight(1f))
@@ -1630,6 +1726,7 @@ fun SplitAdjustDialog(
     var cy by remember { mutableFloatStateOf(pendingLeft.cy) }
     var zoom by remember { mutableFloatStateOf(pendingLeft.zoom) }
     var gap by remember { mutableFloatStateOf(pendingLeft.split?.gap ?: 0f) }
+    var look by remember { mutableStateOf(pendingLeft.look) }
     val frameAspect = left.targetWidth / left.targetHeight.toFloat()
 
     val done: () -> Unit = {
@@ -1637,8 +1734,8 @@ fun SplitAdjustDialog(
             val g = Assistant.splitCenters(frameAspect, bitmap.width / bitmap.height.toFloat(), gap, center, zoom)
             val info = SplitInfo(left.id, right.id, gap)
             onChange(
-                pendingLeft.copy(cx = g[0], cy = cy, zoom = g[2], split = info),
-                pendingRight.copy(cx = g[1], cy = cy, zoom = g[2], split = info),
+                pendingLeft.copy(cx = g[0], cy = cy, zoom = g[2], split = info, look = look),
+                pendingRight.copy(cx = g[1], cy = cy, zoom = g[2], split = info, look = look),
             )
         }
         onClose()
@@ -1679,17 +1776,20 @@ fun SplitAdjustDialog(
                             CropCanvas(
                                 bitmap, g[0], cy, g[2],
                                 Modifier.weight(1f).aspectRatio(frameAspect).border(2.dp, MaterialTheme.colorScheme.outline),
+                                look,
                             )
                             if (gap > 0.01f) Spacer(Modifier.weight(gap)) else Spacer(Modifier.width(3.dp))
                             CropCanvas(
                                 bitmap, g[1], cy, g[2],
                                 Modifier.weight(1f).aspectRatio(frameAspect).border(2.dp, MaterialTheme.colorScheme.outline),
+                                look,
                             )
                         }
                     } else {
                         Text("No se puede previsualizar esta imagen.")
                     }
                 }
+                LookSliders(look) { look = it }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { gap = if (gap > 0.01f) 0f else defaultGap }) {
                         Text(if (gap > 0.01f) "Quitar hueco (mitades seguidas)" else "Respetar el hueco (ventana)")

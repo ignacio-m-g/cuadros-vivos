@@ -1,5 +1,6 @@
 package app.cuadrosvivos.engine
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -10,8 +11,49 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import java.io.ByteArrayOutputStream
+import app.cuadrosvivos.data.Store
 import java.io.File
 import kotlin.math.max
+
+/**
+ * Ajuste de imagen: saturación y contraste como factores (1 = sin cambio) y brillo como
+ * desplazamiento (0 = sin cambio). El panel de tinta electrónica agradece algo más de ambos.
+ */
+data class Look(val saturation: Float = 1.1f, val contrast: Float = 1.1f, val brightness: Float = 0f) {
+    /** Matriz de color 4x5 (mismo formato en Android y en Compose). */
+    fun matrix(): FloatArray {
+        val s = saturation
+        val r = 0.213f * (1f - s)
+        val g = 0.715f * (1f - s)
+        val b = 0.072f * (1f - s)
+        val c = contrast
+        val t = 127.5f * (1f - c) + 255f * brightness
+        return floatArrayOf(
+            c * (r + s), c * g, c * b, 0f, t,
+            c * r, c * (g + s), c * b, 0f, t,
+            c * r, c * g, c * (b + s), 0f, t,
+            0f, 0f, 0f, 1f, 0f,
+        )
+    }
+}
+
+/** Último ajuste usado: de él parte cada imagen nueva. Se guarda en la configuración. */
+object Looks {
+    @Volatile
+    var current: Look = Look()
+
+    fun load(ctx: Context) {
+        val cfg = Store.load(ctx)
+        current = Look(cfg.lookSaturation, cfg.lookContrast, cfg.lookBrightness)
+    }
+
+    fun save(ctx: Context, look: Look) {
+        current = look
+        Store.update(ctx) {
+            it.copy(lookSaturation = look.saturation, lookContrast = look.contrast, lookBrightness = look.brightness)
+        }
+    }
+}
 
 object Renderer {
 
@@ -81,7 +123,7 @@ object Renderer {
      * Compone la imagen a la resolución nativa del cuadro con el encuadre indicado, sobre blanco
      * puro y con algo más de saturación para el panel Spectra 6.
      */
-    fun fit(file: File, w: Int, h: Int, cx: Float, cy: Float, zoom: Float): Bitmap? {
+    fun fit(file: File, w: Int, h: Int, cx: Float, cy: Float, zoom: Float, look: Look): Bitmap? {
         val size = bounds(file) ?: return null
         val targetAspect = w / h.toFloat()
         val region = regionFraction(size.first, size.second, targetAspect, zoom)
@@ -102,9 +144,7 @@ object Renderer {
         val canvas = Canvas(out)
         canvas.drawColor(Color.WHITE)
         val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-        val matrix = ColorMatrix()
-        matrix.setSaturation(1.2f)
-        paint.colorFilter = ColorMatrixColorFilter(matrix)
+        paint.colorFilter = ColorMatrixColorFilter(ColorMatrix(look.matrix()))
         canvas.drawBitmap(src, srcRect, RectF(0f, 0f, w.toFloat(), h.toFloat()), paint)
         src.recycle()
         return out

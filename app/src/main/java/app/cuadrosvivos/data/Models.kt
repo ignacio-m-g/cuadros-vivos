@@ -60,6 +60,10 @@ data class Config(
     val variants: Int = 1,
     /** Distancia en cm entre las zonas de imagen de dos cuadros colgados uno junto a otro. */
     val gapCm: Float = 23f,
+    /** Último ajuste de imagen usado; es el punto de partida de la siguiente. */
+    val lookSaturation: Float = 1.1f,
+    val lookContrast: Float = 1.1f,
+    val lookBrightness: Float = 0f,
 ) {
     fun toJson(): JSONObject {
         val arr = JSONArray()
@@ -73,6 +77,9 @@ data class Config(
         o.put("imageModel", imageModel)
         o.put("variants", variants)
         o.put("gapCm", gapCm.toDouble())
+        o.put("lookSaturation", lookSaturation.toDouble())
+        o.put("lookContrast", lookContrast.toDouble())
+        o.put("lookBrightness", lookBrightness.toDouble())
         return o
     }
 
@@ -93,6 +100,9 @@ data class Config(
                 imageModel = o.optString("imageModel", defaults.imageModel).ifBlank { defaults.imageModel },
                 variants = o.optInt("variants", 1).coerceIn(1, 3),
                 gapCm = o.optDouble("gapCm", 23.0).toFloat().coerceIn(0f, 100f),
+                lookSaturation = o.optDouble("lookSaturation", 1.1).toFloat().coerceIn(0f, 2f),
+                lookContrast = o.optDouble("lookContrast", 1.1).toFloat().coerceIn(0.5f, 1.5f),
+                lookBrightness = o.optDouble("lookBrightness", 0.0).toFloat().coerceIn(-0.3f, 0.3f),
             )
         }
     }
