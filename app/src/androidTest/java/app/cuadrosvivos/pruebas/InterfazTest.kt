@@ -459,7 +459,103 @@ class InterfazTest {
         assertTrue(Wall.pending.isEmpty())
     }
 
+    @Test
+    fun unaPeticionDeGenerarCreaLaImagenLaGuardaYLaEnvia() = prueba {
+        nube.generated = Img.liso(1536, 2048, Img.MAGENTA)
+        nube.order = "{\"mode\":\"generate\",\"query\":\"\",\"prompt\":\"A birthday poster with balloons\",\"frames\":[2],\"split\":false}"
+        abrir("wall")
+        compose.onNodeWithText("Limpiar").performClick()
+
+        compose.onNode(hasSetTextAction()).performTextInput("genera un póster de cumpleaños con globos para el marco derecho")
+        compose.onNodeWithContentDescription("Enviar la petición").performClick()
+        esperar(90, "que llegue la imagen generada") { Wall.results.size == 1 && terminado("Propuesta lista") }
+
+        compose.onNodeWithText("Resultados (1)").assertIsDisplayed()
+        assertEquals(setOf("demo-r"), Wall.pending.keys)
+        assertEquals("IA · A birthday poster with balloons", Wall.pending["demo-r"]!!.item.label)
+        assertEquals(1, nube.count("imagen"))
+        assertEquals("Lo generado se guarda en la biblioteca", 11, Gallery.list(Lab.ctx).size)
+
+        compose.onNodeWithText("Enviar (1)").performClick()
+        esperar(90, "que termine el envío") { terminado("Enviadas") }
+        Img.exigir("La imagen generada, en el cuadro derecho", Img.MAGENTA, centro(der))
+        assertEquals("Al enviarla no se duplica", 11, Gallery.list(Lab.ctx).size)
+    }
+
+    @Test
+    fun siAndroidRecreaLaPantallaEnPlenoEnvioLaAppNoSeQuedaBloqueada() = prueba {
+        // Sin el arranque de demostración, para que al recrearse la pantalla nada reponga el estado.
+        Demo.apply(Lab.ctx, "wall", direcciones())
+        izq.uploadDelayMs = 3000L
+        abrir()
+        compose.onNodeWithText("Enviar (1)").performClick()
+        esperar(20, "que el envío esté en curso") { Wall.busy }
+
+        escenario!!.recreate()
+
+        esperar(60, "que la app quede libre tras recrearse la pantalla") { !Wall.busy }
+        esperar(20, "la pared de nuevo, con la propuesta") { hay("Enviar (1)") }
+        compose.onNodeWithText("Enviar (1)").assertIsDisplayed().assertIsEnabled()
+
+        // Y el envío se puede repetir con normalidad.
+        izq.uploadDelayMs = 0L
+        compose.onNodeWithText("Enviar (1)").performClick()
+        esperar(90, "que termine el envío") { terminado("Enviadas") }
+        assertEquals("Enviadas 1. $enviadasTodas", Wall.status)
+        assertEquals(Pair(2160, 3060), Img.medida(izq.enPantalla()))
+    }
+
+    @Test
+    fun lasImagenesQueYaTienenLosCuadrosSeReutilizanEnOtro() = prueba {
+        peq.guardar("default", "playa.jpg", Img.liso(1200, 1600, Img.CIAN), 300L)
+        izq.guardar("viajes", "monte.jpg", Img.liso(1200, 1600, Img.VERDE), 200L)
+        abrir("wall")
+        compose.onNodeWithText("Limpiar").performClick()
+        compose.onNodeWithText("En cuadros").performClick()
+        esperar(5, "la pestaña de lo guardado en los cuadros") { hay("Cargar") }
+
+        compose.onNodeWithText("Cargar").performClick()
+        esperar(60, "que se lean las imágenes de los cuadros") { terminado("2 imágenes leídas de los cuadros.") }
+        esperar(5, "las miniaturas de lo leído") {
+            hayDescripcion("Cuadro pequeño · playa.jpg") && hayDescripcion("Marco grande Izq · monte.jpg")
+        }
+        assertTrue(hay("Recargar"))
+
+        // La del cuadro pequeño se pone en el grande derecho.
+        compose.onNodeWithContentDescription("Cuadro pequeño · playa.jpg").performClick()
+        esperar(5, "la ficha de la imagen") { hay("Poner en Marco grande Der") }
+        assertFalse("Lo leído de un cuadro no se puede borrar de la biblioteca", hay("Borrar de la biblioteca"))
+        compose.onNodeWithText("Poner en Marco grande Der").performScrollTo().performClick()
+        esperar(20, "que quede pendiente en el cuadro derecho") { Wall.pending.containsKey("demo-r") && !Wall.busy }
+        compose.onNodeWithText("Enviar (1)").performClick()
+        esperar(90, "que termine el envío") { terminado("Enviadas") }
+
+        Img.exigir("La imagen del cuadro pequeño, ahora en el derecho", Img.CIAN, centro(der))
+        assertEquals(Pair(2160, 3060), Img.medida(der.enPantalla()))
+        assertEquals("Lo leído de los cuadros no ensucia la biblioteca", 10, Gallery.list(Lab.ctx).size)
+    }
+
     // ------------------------------------------------------------ Escenas
+
+    @Test
+    fun unaEscenaSeCargaEnLaParedParaRevisarlaYSeBorraConConfirmacion() = prueba {
+        abrir("scenes")
+        esperar(5, "las escenas") { hay("Verano") }
+
+        // «Verano» es la segunda de la lista y usa los tres cuadros.
+        compose.onAllNodesWithText("Ver en pared")[1].performScrollTo().performClick()
+        esperar(5, "la escena cargada en la pared") { Wall.pending.size == 3 }
+        assertEquals("Escena «Verano» cargada en la pared. Pulsa Enviar.", Wall.status)
+        compose.onNodeWithText("Enviar (3)").assertIsDisplayed()
+        assertTrue("Cargarla no envía nada", peq.uploads().isEmpty() && izq.uploads().isEmpty() && der.uploads().isEmpty())
+
+        compose.onAllNodesWithContentDescription("Borrar la escena")[0].performScrollTo().performClick()
+        esperar(5, "la confirmación") { hay("¿Borrar la escena «Navidad»?") }
+        compose.onNodeWithText("Borrar").performClick()
+        esperar(5, "que la escena desaparezca") { !hay("Navidad") }
+        assertEquals(listOf("Verano"), Scenes.list(Lab.ctx).map { it.name })
+        assertTrue("Su programación se borra con ella", Schedules.load(Lab.ctx).isEmpty())
+    }
 
     @Test
     fun unaEscenaSeAplicaDesdeSuPestanaOPidiendolaPorSuNombre() = prueba {
@@ -539,6 +635,29 @@ class InterfazTest {
     }
 
     @Test
+    fun variasImagenesDeLaBibliotecaSeBorranALaVez() = prueba {
+        abrir("library")
+        esperar(5, "la biblioteca") { hay("Seleccionar") }
+        compose.onNodeWithText("Seleccionar").performClick()
+        esperar(5, "el modo de selección") { hay("Hecho") }
+        compose.onNodeWithContentDescription("Póster de ejemplo · KIOTO").performClick()
+        compose.onNodeWithContentDescription("Póster de ejemplo · SELVA").performClick()
+        esperar(5, "el botón de borrar la selección") { hay("Borrar (2)") }
+        assertFalse("Al seleccionar, tocar una imagen no abre su ficha", hay("Poner en Marco grande Der"))
+
+        compose.onNodeWithText("Borrar (2)").performClick()
+        esperar(5, "la confirmación") { hay("¿Borrar 2 imágenes de la biblioteca?") }
+        compose.onNodeWithText("Borrar").performClick()
+        esperar(5, "que queden ocho imágenes") { hay("8 imágenes", parcial = true) }
+
+        assertEquals(8, Gallery.list(Lab.ctx).size)
+        assertTrue("Se sale del modo de selección", hay("Seleccionar"))
+        assertFalse(hayDescripcion("Póster de ejemplo · KIOTO"))
+        assertFalse(hayDescripcion("Póster de ejemplo · SELVA"))
+        assertTrue(hayDescripcion("Póster de ejemplo · ALPES"))
+    }
+
+    @Test
     fun unaPanoramicaDeLaBibliotecaSeReparteEntreLosDosGrandes() = prueba {
         abrir("library")
         esperar(5, "la biblioteca") { hay("Seleccionar") }
@@ -550,18 +669,14 @@ class InterfazTest {
         esperar(5, "que solo quede la panorámica") { hayDescripcion("Panorámica de ejemplo") && !hayDescripcion("Póster de ejemplo · ALPES") }
 
         // Con el teclado abierto no hay sitio para todo: la pared se recoge y el resultado sigue a la vista.
-        try {
-            compose.waitUntil(6000L) { tecladoAbierto() }
-        } catch (e: Throwable) {
-            // este emulador no ha sacado el teclado en pantalla
-        }
-        val keyboard = tecladoAbierto()
+        esperar(10, "que salga el teclado al escribir en el buscador") { tecladoAbierto() }
         esperar(8, "que el resultado de la búsqueda se vea mientras se escribe") { seVe("Panorámica de ejemplo") }
-        if (keyboard) assertFalse("Mientras se busca con el teclado, la pared se recoge", hayDescripcion("Cuadro Cuadro pequeño"))
+        assertFalse("Mientras se busca con el teclado, la pared se recoge", hayDescripcion("Cuadro Cuadro pequeño"))
 
         // Al abrir la imagen se cierra el teclado y la pared vuelve.
         compose.onNodeWithContentDescription("Panorámica de ejemplo").performClick()
         esperar(5, "la ficha de la imagen") { hay("Como una ventana (respeta el hueco)") }
+        esperar(8, "que el teclado se cierre al abrir la imagen") { !tecladoAbierto() }
         assertTrue(hay("Repartir entre Marco grande Izq y Marco grande Der (para imágenes apaisadas)"))
         compose.onNodeWithText("Como una ventana (respeta el hueco)").performScrollTo().performClick()
         esperar(20, "que la imagen quede repartida") { Wall.pending.size == 2 && !Wall.busy }

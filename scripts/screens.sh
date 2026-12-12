@@ -17,6 +17,12 @@ shot 02-ficha sheet
 shot 03-encuadre adjust
 shot 04-reparto split
 shot 05-biblioteca library
+# La búsqueda en la biblioteca con el teclado abierto: los resultados deben seguir a la vista.
+adb shell input tap 400 1255
+sleep 2
+adb shell input text panor
+sleep 3
+adb exec-out screencap -p > shots/10-busqueda.png
 shot 06-escenas scenes
 shot 07-config settings
 adb shell cmd uimode night no
