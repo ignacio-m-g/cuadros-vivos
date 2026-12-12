@@ -16,6 +16,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.util.Collections
 import kotlin.math.max
 
 /**
@@ -33,8 +34,18 @@ data class TrayItem(
     val ok: Boolean = true,
 )
 
+/** Dos cuadros que comparten una misma imagen repartida. gap: hueco entre ambos, en anchos de imagen. */
+data class SplitInfo(val leftId: String, val rightId: String, val gap: Float)
+
 /** Imagen asignada a un cuadro y pendiente de enviar, con su encuadre. */
-data class Pending(val item: TrayItem, val file: File, val cx: Float, val cy: Float, val zoom: Float)
+data class Pending(
+    val item: TrayItem,
+    val file: File,
+    val cx: Float,
+    val cy: Float,
+    val zoom: Float,
+    val split: SplitInfo? = null,
+)
 
 /** Flujo: orden -> interpretación -> imágenes en la bandeja -> asignación a cuadros -> envío. */
 object Assistant {
@@ -265,19 +276,34 @@ object Assistant {
         val imageAspect = size.first / size.second.toFloat()
         if (imageAspect < frameAspect * 1.15f) return null
 
-        // Hueco en anchos de imagen del cuadro (131 ppp en el panel de 28,5").
-        val widthCm = left.targetWidth / 131f * 2.54f
-        val gap = if (withGap) (cfg.gapCm / widthCm).coerceIn(0f, 1.5f) else 0f
-        val combinedAspect = (2f + gap) * frameAspect
-        val zoom = max(1f, combinedAspect / imageAspect)
-        val part = (frameAspect / imageAspect) / zoom
-        val span = ((2f + gap) * part).coerceAtMost(1f)
-        val center = item.cx.coerceIn(span / 2f, 1f - span / 2f)
+        val gap = if (withGap) gapFraction(cfg, left) else 0f
+        val g = splitCenters(frameAspect, imageAspect, gap, item.cx, 1f)
         val ready = item.copy(full = file)
+        val info = SplitInfo(left.id, right.id, gap)
         val out = LinkedHashMap<String, Pending>()
-        out[left.id] = Pending(ready, file, center - span / 2f + part / 2f, item.cy, zoom)
-        out[right.id] = Pending(ready, file, center + span / 2f - part / 2f, item.cy, zoom)
+        out[left.id] = Pending(ready, file, g[0], item.cy, g[2], info)
+        out[right.id] = Pending(ready, file, g[1], item.cy, g[2], info)
         return out
+    }
+
+    /** Hueco entre las imágenes de dos cuadros contiguos, en anchos de imagen (131 ppp en el de 28,5"). */
+    fun gapFraction(cfg: Config, frame: Frame): Float {
+        val widthCm = frame.targetWidth / 131f * 2.54f
+        return (cfg.gapCm / widthCm).coerceIn(0f, 1.5f)
+    }
+
+    /**
+     * Geometría del reparto para un centro y un zoom dados, ya ajustados a lo posible.
+     * Devuelve [cx izquierdo, cx derecho, zoom, centro, ancho de cada mitad, ancho total],
+     * todo en fracciones de la imagen. Vale para imágenes más apaisadas que el cuadro.
+     */
+    fun splitCenters(frameAspect: Float, imageAspect: Float, gap: Float, center: Float, zoom: Float): FloatArray {
+        val minZoom = max(1f, (2f + gap) * frameAspect / imageAspect)
+        val z = zoom.coerceIn(minZoom, max(minZoom, 6f))
+        val part = (frameAspect / imageAspect) / z
+        val span = ((2f + gap) * part).coerceAtMost(1f)
+        val c = center.coerceIn(span / 2f, 1f - span / 2f)
+        return floatArrayOf(c - span / 2f + part / 2f, c + span / 2f - part / 2f, z, c, part, span)
     }
 
     /** Reparte las mejores imágenes entre los cuadros que pedía la orden, una distinta por cuadro. */
@@ -320,19 +346,24 @@ object Assistant {
         return out
     }
 
-    /** Envía cada imagen pendiente a su cuadro. Devuelve el mensaje y los ids de cuadro que sí la recibieron. */
+    /**
+     * Envía cada imagen pendiente a su cuadro, todos a la vez. Devuelve el mensaje y los ids de
+     * cuadro que sí la recibieron. onFrames recibe en cada momento los cuadros aún en curso.
+     */
     suspend fun send(
         ctx: Context,
         list: List<Pair<Frame, Pending>>,
-        onFrame: (String?) -> Unit = {},
+        onFrames: (Set<String>) -> Unit = {},
         progress: (String) -> Unit,
     ): Pair<String, List<String>> {
-        val sent = ArrayList<String>()
+        if (list.isEmpty()) return Pair("No hay nada que enviar.", emptyList())
+
+        // Primero se componen las imágenes de una en una (es rápido y evita picos de memoria).
+        progress("Preparando ${list.size} imagen(es)…")
+        val ready = ArrayList<Triple<Frame, Pending, ByteArray>>()
         for (pair in list) {
             val frame = pair.first
             val p = pair.second
-            onFrame(frame.id)
-            progress("Enviando a ${frame.name}… (si está dormido, despertarlo puede tardar un minuto)")
             val jpeg = withContext(Dispatchers.Default) {
                 val bitmap = Renderer.fit(p.file, frame.targetWidth, frame.targetHeight, p.cx, p.cy, p.zoom)
                 if (bitmap == null) {
@@ -343,14 +374,39 @@ object Assistant {
                     bytes
                 }
             }
-            if (jpeg != null && Pusher.push(ctx, frame, jpeg)) {
-                sent.add(frame.id)
-                // Lo enviado también queda en la biblioteca (salvo que venga de una escena guardada).
-                val path = p.file.path
-                if (!path.contains("/scenes/") && !path.contains("/history/")) Gallery.addCopy(ctx, p.file, p.item.label)
-            }
+            if (jpeg != null) ready.add(Triple(frame, p, jpeg))
         }
-        onFrame(null)
+
+        // Después, despertar y subir a todos los cuadros en paralelo.
+        val active = Collections.synchronizedSet(HashSet<String>())
+        for (t in ready) active.add(t.first.id)
+        onFrames(HashSet(active))
+        progress(
+            if (ready.size > 1) {
+                "Enviando a ${ready.size} cuadros a la vez… (si están dormidos, despertarlos puede tardar un minuto)"
+            } else {
+                "Enviando a ${ready.firstOrNull()?.first?.name ?: "el cuadro"}… (si está dormido, puede tardar un minuto)"
+            },
+        )
+        val results = coroutineScope {
+            ready.map { t ->
+                async {
+                    val ok = Pusher.push(ctx, t.first, t.third)
+                    active.remove(t.first.id)
+                    onFrames(HashSet(active))
+                    if (ok) {
+                        // Lo enviado también queda en la biblioteca (salvo escenas e historial).
+                        val path = t.second.file.path
+                        if (!path.contains("/scenes/") && !path.contains("/history/")) {
+                            Gallery.addCopy(ctx, t.second.file, t.second.item.label)
+                        }
+                    }
+                    Pair(t.first.id, ok)
+                }
+            }.awaitAll()
+        }
+        onFrames(emptySet())
+        val sent = results.filter { it.second }.map { it.first }
         val failed = list.size - sent.size
         val message = if (failed == 0) {
             "Enviadas ${sent.size}. El cuadro tarda en torno a medio minuto en repintar."

@@ -10,10 +10,16 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /** Contacto con un cuadro: despertarlo si duerme, leer su estado y subirle una imagen. */
 object Pusher {
-    private val mutex = Mutex()
+    // Cada cuadro tiene su cerrojo, así varios se atienden a la vez. El Bluetooth sí va de uno
+    // en uno (son segundos); la espera a la Wi-Fi y la subida, que es lo lento, van en paralelo.
+    private val locks = ConcurrentHashMap<String, Mutex>()
+    private val bleMutex = Mutex()
+
+    private fun lockFor(frameId: String): Mutex = locks.getOrPut(frameId) { Mutex() }
 
     /** Copia local de la imagen que muestra cada cuadro, para la miniatura. */
     fun thumbFile(ctx: Context, frameId: String): File {
@@ -59,7 +65,7 @@ object Pusher {
      */
     private suspend fun guessMacs(ctx: Context, frame: Frame): List<String> {
         val taken = Store.load(ctx).frames.filter { it.id != frame.id }.map { it.bleMac.uppercase() }.filter { it.isNotBlank() }
-        val nearby = BleWaker.scan(ctx, 12_000L).filter { !taken.contains(it.mac.uppercase()) }
+        val nearby = bleMutex.withLock { BleWaker.scan(ctx, 12_000L) }.filter { !taken.contains(it.mac.uppercase()) }
         val byName = nearby.filter { BleWaker.nameMatches(frame.name, it.name) }
         val pool = if (byName.isNotEmpty()) byName else nearby.filter { it.isFrame }
         return pool.sortedByDescending { it.rssi }.map { it.mac }.take(4)
@@ -71,7 +77,7 @@ object Pusher {
         if (direct != null) return direct
 
         if (frame.bleMac.isNotBlank()) {
-            val woke = BleWaker.wake(ctx, frame.bleMac)
+            val woke = bleMutex.withLock { BleWaker.wake(ctx, frame.bleMac) }
             Store.log(ctx, "${frame.name}: despertar por Bluetooth ${if (woke) "OK" else "fallo"} (${BleWaker.lastDetail})")
             return waitOnline(client, 20)
         }
@@ -83,7 +89,7 @@ object Pusher {
             return null
         }
         for (mac in candidates) {
-            val woke = BleWaker.wake(ctx, mac)
+            val woke = bleMutex.withLock { BleWaker.wake(ctx, mac) }
             Store.log(ctx, "${frame.name}: probando $mac: ${if (woke) "pulso enviado" else "fallo"} (${BleWaker.lastDetail})")
             if (!woke) continue
             val info = waitOnline(client, 10)
@@ -108,7 +114,7 @@ object Pusher {
     }
 
     suspend fun probe(ctx: Context, frame: Frame): String = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        lockFor(frame.id).withLock {
             val info = reach(ctx, frame)
             if (info == null) {
                 "${frame.name}: no responde"
@@ -125,7 +131,7 @@ object Pusher {
 
     /** Sube y muestra el JPEG. Devuelve true si el cuadro lo aceptó. */
     suspend fun push(ctx: Context, frame: Frame, jpeg: ByteArray): Boolean = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        lockFor(frame.id).withLock {
             val info = reach(ctx, frame)
             if (info == null) {
                 Store.log(ctx, "${frame.name}: no responde")

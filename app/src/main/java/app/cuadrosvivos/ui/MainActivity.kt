@@ -123,6 +123,7 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.lifecycleScope
 import app.cuadrosvivos.ai.Assistant
 import app.cuadrosvivos.ai.Pending
+import app.cuadrosvivos.ai.SplitInfo
 import app.cuadrosvivos.ai.TrayItem
 import app.cuadrosvivos.data.Config
 import app.cuadrosvivos.data.Frame
@@ -240,7 +241,7 @@ object Wall {
     /** El último mensaje de estado es un error. */
     var error by mutableStateOf(false)
     /** Cuadro al que se está enviando ahora mismo. */
-    var activeFrame by mutableStateOf<String?>(null)
+    var activeFrames by mutableStateOf(setOf<String>())
     /** Tarea en curso, para poder cancelarla. */
     var job: Job? = null
     /** Descarga en segundo plano de las candidatas a resolución completa. */
@@ -373,7 +374,7 @@ fun WallScreen(
                 } finally {
                     // Siempre se libera, también si la tarea se cancela o la pantalla se recrea.
                     Wall.busy = false
-                    Wall.activeFrame = null
+                    Wall.activeFrames = emptySet()
                     gallery = Gallery.list(ctx)
                 }
             }
@@ -446,7 +447,7 @@ fun WallScreen(
                 val p = Wall.pending[f.id]
                 if (p != null) list.add(Pair(f, p))
             }
-            val result = Assistant.send(ctx, list, { Wall.activeFrame = it }) { Wall.status = it }
+            val result = Assistant.send(ctx, list, { Wall.activeFrames = it }) { Wall.status = it }
             Wall.pending = Wall.pending - result.second.toSet()
             Wall.error = result.second.size < list.size
             Wall.status = result.first
@@ -458,7 +459,7 @@ fun WallScreen(
         launchTask {
             val p = Wall.pending[frame.id]
             if (p != null) {
-                val result = Assistant.send(ctx, listOf(Pair(frame, p)), { Wall.activeFrame = it }) { Wall.status = it }
+                val result = Assistant.send(ctx, listOf(Pair(frame, p)), { Wall.activeFrames = it }) { Wall.status = it }
                 Wall.pending = Wall.pending - result.second.toSet()
                 Wall.error = result.second.isEmpty()
                 Wall.status = result.first
@@ -471,7 +472,7 @@ fun WallScreen(
         launchTask {
             Wall.status = "Aplicando la escena «${scene.name}»…"
             val list = Assistant.scenePendings(config, scene)
-            val result = Assistant.send(ctx, list, { Wall.activeFrame = it }) { Wall.status = it }
+            val result = Assistant.send(ctx, list, { Wall.activeFrames = it }) { Wall.status = it }
             Wall.error = result.second.size < list.size
             Wall.status = result.first
             reload()
@@ -594,7 +595,7 @@ fun WallScreen(
                             tileHeight = tileHeight,
                             pending = Wall.pending[frame.id],
                             highlighted = hovered,
-                            active = Wall.activeFrame == frame.id,
+                            active = Wall.activeFrames.contains(frame.id),
                             tick = Wall.tick,
                             onBounds = { frameBounds[frame.id] = it },
                             onTap = { sheetFrameId = frame.id },
@@ -826,7 +827,7 @@ fun WallScreen(
                             Wall.status = "Esa imagen no es lo bastante apaisada para repartirla entre dos cuadros."
                         } else {
                             Wall.pending = Wall.pending + parts
-                            Wall.status = "Repartida entre ${pair.first.name} y ${pair.second.name}. Toca un cuadro para ajustar su mitad y pulsa Enviar."
+                            Wall.status = "Repartida entre ${pair.first.name} y ${pair.second.name}. Toca uno de los dos → Encuadrar para mover o ampliar la ventana conjunta, y pulsa Enviar."
                         }
                     }
                 }
@@ -910,7 +911,27 @@ fun WallScreen(
     val adjustId = adjustFrameId
     val adjustFrame = config.frames.firstOrNull { it.id == adjustId }
     val adjustPending = if (adjustId != null) Wall.pending[adjustId] else null
-    if (adjustFrame != null && adjustPending != null) {
+    // Si la imagen está repartida entre dos cuadros, el encuadre se ajusta en conjunto.
+    val splitInfo = adjustPending?.split
+    val splitLeft = if (splitInfo != null) config.frames.firstOrNull { it.id == splitInfo.leftId } else null
+    val splitRight = if (splitInfo != null) config.frames.firstOrNull { it.id == splitInfo.rightId } else null
+    val pendingLeft = if (splitLeft != null) Wall.pending[splitLeft.id] else null
+    val pendingRight = if (splitRight != null) Wall.pending[splitRight.id] else null
+    if (splitLeft != null && splitRight != null && pendingLeft != null && pendingRight != null &&
+        pendingLeft.split != null && pendingLeft.split == pendingRight.split
+    ) {
+        SplitAdjustDialog(
+            left = splitLeft,
+            right = splitRight,
+            pendingLeft = pendingLeft,
+            pendingRight = pendingRight,
+            defaultGap = Assistant.gapFraction(config, splitLeft),
+            onChange = { a, b ->
+                Wall.pending = Wall.pending + Pair(splitLeft.id, a) + Pair(splitRight.id, b)
+            },
+            onClose = { adjustFrameId = null },
+        )
+    } else if (adjustFrame != null && adjustPending != null) {
         AdjustDialog(
             frame = adjustFrame,
             pending = adjustPending,
@@ -1577,5 +1598,93 @@ fun SetupCard(config: Config, onSettings: () -> Unit) {
             }
         }
         Text("Configurar", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+    }
+}
+
+/** Encuadre conjunto de una imagen repartida entre dos cuadros: se mueve y amplía la ventana entera. */
+@Composable
+fun SplitAdjustDialog(
+    left: Frame,
+    right: Frame,
+    pendingLeft: Pending,
+    pendingRight: Pending,
+    defaultGap: Float,
+    onChange: (Pending, Pending) -> Unit,
+    onClose: () -> Unit,
+) {
+    val bitmap = remember(pendingLeft.file.path) { Renderer.preview(pendingLeft.file, 1800)?.asImageBitmap() }
+    var center by remember { mutableFloatStateOf((pendingLeft.cx + pendingRight.cx) / 2f) }
+    var cy by remember { mutableFloatStateOf(pendingLeft.cy) }
+    var zoom by remember { mutableFloatStateOf(pendingLeft.zoom) }
+    var gap by remember { mutableFloatStateOf(pendingLeft.split?.gap ?: 0f) }
+    val frameAspect = left.targetWidth / left.targetHeight.toFloat()
+
+    val done: () -> Unit = {
+        if (bitmap != null) {
+            val g = Assistant.splitCenters(frameAspect, bitmap.width / bitmap.height.toFloat(), gap, center, zoom)
+            val info = SplitInfo(left.id, right.id, gap)
+            onChange(
+                pendingLeft.copy(cx = g[0], cy = cy, zoom = g[2], split = info),
+                pendingRight.copy(cx = g[1], cy = cy, zoom = g[2], split = info),
+            )
+        }
+        onClose()
+    }
+
+    Dialog(onDismissRequest = done, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Encuadre conjunto", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Arrastra para mover la ventana y pellizca para ampliarla; los dos cuadros se mueven juntos. " +
+                        "El hueco entre ellos es el de la pared.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    if (bitmap != null) {
+                        val imageAspect = bitmap.width / bitmap.height.toFloat()
+                        val g = Assistant.splitCenters(frameAspect, imageAspect, gap, center, zoom)
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .pointerInput(Unit) {
+                                    detectTransformGestures { _, pan, zoomChange, _ ->
+                                        val scaled = Assistant.splitCenters(frameAspect, imageAspect, gap, center, zoom * zoomChange)
+                                        val viewW = max(1, size.width).toFloat()
+                                        val viewH = max(1, size.height).toFloat()
+                                        val moved = Assistant.splitCenters(
+                                            frameAspect, imageAspect, gap, center - pan.x / viewW * scaled[5], scaled[2],
+                                        )
+                                        val rh = Renderer.regionFraction(bitmap.width, bitmap.height, frameAspect, moved[2]).second
+                                        center = moved[3]
+                                        zoom = moved[2]
+                                        cy = (cy - pan.y / viewH * rh).coerceIn(rh / 2f, 1f - rh / 2f)
+                                    }
+                                },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CropCanvas(
+                                bitmap, g[0], cy, g[2],
+                                Modifier.weight(1f).aspectRatio(frameAspect).border(2.dp, MaterialTheme.colorScheme.outline),
+                            )
+                            if (gap > 0.01f) Spacer(Modifier.weight(gap)) else Spacer(Modifier.width(3.dp))
+                            CropCanvas(
+                                bitmap, g[1], cy, g[2],
+                                Modifier.weight(1f).aspectRatio(frameAspect).border(2.dp, MaterialTheme.colorScheme.outline),
+                            )
+                        }
+                    } else {
+                        Text("No se puede previsualizar esta imagen.")
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { gap = if (gap > 0.01f) 0f else defaultGap }) {
+                        Text(if (gap > 0.01f) "Quitar hueco (mitades seguidas)" else "Respetar el hueco (ventana)")
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Button(onClick = done) { Text("Listo") }
+                }
+            }
+        }
     }
 }
