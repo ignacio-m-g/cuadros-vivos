@@ -64,7 +64,7 @@ class FrameClient(private val ip: String) {
     }
 
     /** POST /upload con show_now=1: sube el JPEG y lo muestra de inmediato. */
-    fun upload(jpeg: ByteArray, filename: String, showNow: Boolean): Boolean {
+    fun upload(jpeg: ByteArray, filename: String, showNow: Boolean, gallery: String = GALLERY): Boolean {
         return try {
             val body = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
@@ -72,7 +72,7 @@ class FrameClient(private val ip: String) {
                 .build()
             val u = url("upload")
                 .addQueryParameter("filename", filename)
-                .addQueryParameter("gallery", GALLERY)
+                .addQueryParameter("gallery", gallery)
                 .addQueryParameter("show_now", if (showNow) "1" else "0")
                 .build()
             http.newCall(Request.Builder().url(u).post(body).build()).execute().use { it.isSuccessful }
@@ -85,6 +85,29 @@ class FrameClient(private val ip: String) {
     fun show(path: String): Boolean {
         return try {
             val payload = JSONObject().put("play_type", 0).put("image", path)
+            val body = payload.toString().toRequestBody("application/json".toMediaType())
+            http.newCall(Request.Builder().url(url("show").build()).post(body).build()).execute().use { it.isSuccessful }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** DELETE y PUT /gallery: deja una galería vacía y recién creada con ese nombre. */
+    fun resetGallery(name: String): Boolean {
+        return try {
+            val u = url("gallery").addQueryParameter("name", name).build()
+            http.newCall(Request.Builder().url(u).delete().build()).execute().close()
+            val empty = ByteArray(0).toRequestBody(null)
+            http.newCall(Request.Builder().url(u).put(empty).build()).execute().use { it.isSuccessful }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** POST /show con play_type 1: el propio cuadro va cambiando entre las imágenes de la galería. */
+    fun showGallery(gallery: String, seconds: Int): Boolean {
+        return try {
+            val payload = JSONObject().put("play_type", 1).put("gallery", gallery).put("duration", seconds)
             val body = payload.toString().toRequestBody("application/json".toMediaType())
             http.newCall(Request.Builder().url(url("show").build()).post(body).build()).execute().use { it.isSuccessful }
         } catch (e: Exception) {

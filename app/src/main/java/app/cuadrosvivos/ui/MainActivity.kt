@@ -12,6 +12,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -64,6 +65,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
@@ -75,6 +77,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
@@ -379,6 +382,7 @@ fun WallScreen(
     var libQuery by remember { mutableStateOf("") }
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(setOf<String>()) }
+    var rotationPaths by remember { mutableStateOf<List<String>?>(null) }
 
     // Lanza una tarea larga en el ámbito de la app; una sola a la vez.
     val launchTask: (suspend () -> Unit) -> Unit = { block ->
@@ -502,6 +506,23 @@ fun WallScreen(
             Wall.error = result.second.size < list.size
             Wall.status = result.first
             reload()
+        }
+    }
+
+    // Selector de fotos del sistema: en un Pixel enseña también los álbumes de Google Fotos.
+    val photoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(60),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            launchTask {
+                Wall.status = "Importando ${uris.size} fotos…"
+                val added = Assistant.importUris(ctx, uris)
+                gallery = Gallery.list(ctx)
+                Wall.segment = 1
+                selecting = true
+                selected = added.map { it.path }.toSet()
+                Wall.status = "${added.size} fotos añadidas y seleccionadas. Pulsa «Rotación» para que los cuadros las vayan cambiando."
+            }
         }
     }
 
@@ -763,6 +784,16 @@ fun WallScreen(
                                     modifier = Modifier.weight(1f),
                                     style = MaterialTheme.typography.labelSmall,
                                 )
+                                if (!selecting) {
+                                    TextButton(onClick = {
+                                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                    }) { Text("Añadir fotos") }
+                                }
+                                if (selecting && selected.isNotEmpty()) {
+                                    TextButton(onClick = { rotationPaths = selected.toList() }) {
+                                        Text("Rotación (${selected.size})")
+                                    }
+                                }
                                 if (selecting && selected.isNotEmpty()) {
                                     TextButton(onClick = {
                                         val paths = selected
@@ -909,6 +940,27 @@ fun WallScreen(
                 openItem = null
             },
             onClose = { openItem = null },
+        )
+    }
+
+    val toRotate = rotationPaths
+    if (toRotate != null) {
+        RotationDialog(
+            count = toRotate.size,
+            frames = config.frames,
+            look = Looks.current,
+            hasAi = config.geminiKey.isNotBlank(),
+            onCreate = { frameIds, hours, ai ->
+                rotationPaths = null
+                selecting = false
+                selected = emptySet()
+                launchTask {
+                    val files = toRotate.map { File(it) }.filter { it.exists() }
+                    Wall.status = Assistant.createRotation(ctx, files, frameIds, hours, ai) { Wall.status = it }
+                    reload()
+                }
+            },
+            onClose = { rotationPaths = null },
         )
     }
 
@@ -1467,7 +1519,10 @@ fun AdjustDialog(
                     }
                 }
                 LookSliders(look) { look = it }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     TextButton(onClick = {
                         onRemove()
                         onClose()
@@ -1482,9 +1537,8 @@ fun AdjustDialog(
                         onChange(pending.copy(cx = cx, cy = cy, zoom = zoom, look = look))
                         onUpscale()
                     }) { Text("Mejorar con IA") }
-                    Spacer(Modifier.weight(1f))
-                    Button(onClick = done) { Text("Listo") }
                 }
+                Button(onClick = done, modifier = Modifier.fillMaxWidth()) { Text("Listo") }
             }
         }
     }
@@ -1800,4 +1854,66 @@ fun SplitAdjustDialog(
             }
         }
     }
+}
+
+/** Opciones para convertir un grupo de fotos en una rotación dentro de los cuadros. */
+@Composable
+fun RotationDialog(
+    count: Int,
+    frames: List<Frame>,
+    look: Look,
+    hasAi: Boolean,
+    onCreate: (Set<String>, Float, Boolean) -> Unit,
+    onClose: () -> Unit,
+) {
+    var chosen by remember { mutableStateOf(frames.map { it.id }.toSet()) }
+    var hours by remember { mutableStateOf("1") }
+    var ai by remember { mutableStateOf(hasAi) }
+    val parsed = hours.trim().replace(',', '.').toFloatOrNull()
+    val percent: (Float) -> String = { v ->
+        val p = (v * 100f).roundToInt()
+        if (p > 0) "+$p %" else "$p %"
+    }
+
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Rotación de $count fotos") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("En qué cuadros", style = MaterialTheme.typography.labelLarge)
+                for (frame in frames) {
+                    val on = chosen.contains(frame.id)
+                    Row(
+                        Modifier.fillMaxWidth().clickable { chosen = if (on) chosen - frame.id else chosen + frame.id },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = on, onCheckedChange = { chosen = if (on) chosen - frame.id else chosen + frame.id })
+                        Text(frame.name.ifBlank { "Cuadro" })
+                    }
+                }
+                OutlinedTextField(
+                    hours, { hours = it },
+                    label = { Text("Cambiar cada (horas)") },
+                    singleLine = true,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(checked = ai && hasAi, onCheckedChange = { ai = it }, enabled = hasAi)
+                    Text("  Encuadre automático con IA")
+                }
+                Text(
+                    "A cada foto se le aplica tu ajuste actual (saturación ${percent(look.saturation - 1f)}, " +
+                        "contraste ${percent(look.contrast - 1f)}, brillo ${percent(look.brightness)}). " +
+                        "Con el encuadre con IA, una copia pequeña de cada foto se envía a Gemini para localizar lo importante. " +
+                        "La rotación sustituye a la anterior y la ejecuta el propio cuadro.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = chosen.isNotEmpty() && parsed != null && parsed > 0f, onClick = {
+                if (parsed != null) onCreate(chosen, parsed, ai && hasAi)
+            }) { Text("Crear rotación") }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text("Cancelar") } },
+    )
 }

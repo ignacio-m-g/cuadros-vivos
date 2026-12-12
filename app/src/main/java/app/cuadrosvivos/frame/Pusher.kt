@@ -227,4 +227,48 @@ object Pusher {
     }
 
     fun fetch(frame: Frame, path: String): ByteArray? = FrameClient(frame.ip).fetchImage(path)
+
+    /**
+     * Deja en el cuadro una galería con las imágenes dadas y le pide que vaya rotando entre
+     * ellas cada cierto tiempo. La rotación la hace el propio cuadro, sin depender del móvil.
+     * produce(i) devuelve el JPEG i ya compuesto para este cuadro, o null si esa imagen falla.
+     */
+    suspend fun rotation(
+        ctx: Context,
+        frame: Frame,
+        count: Int,
+        seconds: Int,
+        produce: (Int) -> ByteArray?,
+        progress: (String) -> Unit,
+    ): Int = withContext(Dispatchers.IO) {
+        lockFor(frame.id).withLock {
+            val info = reach(ctx, frame)
+            if (info == null) {
+                Store.log(ctx, "${frame.name}: no responde; no se pudo crear la rotación")
+                0
+            } else {
+                saveInfo(ctx, frame, info)
+                val client = FrameClient(frame.ip)
+                client.resetGallery(ROTATION_GALLERY)
+                var uploaded = 0
+                var firstJpeg: ByteArray? = null
+                for (i in 0 until count) {
+                    progress("${frame.name}: subiendo foto ${i + 1} de $count…")
+                    val jpeg = produce(i) ?: continue
+                    val name = "r_%03d.jpg".format(i)
+                    if (client.upload(jpeg, name, false, ROTATION_GALLERY)) {
+                        uploaded++
+                        if (firstJpeg == null) firstJpeg = jpeg
+                    }
+                }
+                val started = uploaded > 0 && client.showGallery(ROTATION_GALLERY, seconds)
+                Store.log(ctx, "${frame.name}: rotación de $uploaded fotos cada $seconds s: ${if (started) "en marcha" else "no arrancó"}")
+                val shown = firstJpeg
+                if (started && shown != null) thumbFile(ctx, frame.id).writeBytes(shown)
+                if (started) uploaded else 0
+            }
+        }
+    }
+
+    private const val ROTATION_GALLERY = "rotacion"
 }

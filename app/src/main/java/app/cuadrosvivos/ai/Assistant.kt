@@ -1,6 +1,7 @@
 package app.cuadrosvivos.ai
 
 import android.content.Context
+import android.net.Uri
 import app.cuadrosvivos.data.Config
 import app.cuadrosvivos.data.Frame
 import app.cuadrosvivos.data.Gallery
@@ -460,6 +461,87 @@ object Assistant {
             }.awaitAll()
         }
         perFrame.flatten()
+    }
+
+    /** Copia a la biblioteca las fotos elegidas en el selector del sistema (incluye Google Fotos). */
+    suspend fun importUris(ctx: Context, uris: List<Uri>): List<File> = withContext(Dispatchers.IO) {
+        val out = ArrayList<File>()
+        for (uri in uris) {
+            try {
+                val input = ctx.contentResolver.openInputStream(uri) ?: continue
+                val file = input.use { Gallery.addStream(ctx, it, "Foto importada") }
+                if (Renderer.bounds(file) == null) Gallery.delete(ctx, file) else out.add(file)
+            } catch (e: Exception) {
+                Store.log(ctx, "No se pudo importar una foto: ${e.message}")
+            }
+        }
+        out
+    }
+
+    /**
+     * Convierte un grupo de fotos en una rotación dentro de los cuadros elegidos: cada foto se
+     * encuadra (con IA si se pide), se le aplica el ajuste de imagen actual y se sube; después
+     * es el propio cuadro quien las va cambiando cada "hours" horas.
+     */
+    suspend fun createRotation(
+        ctx: Context,
+        files: List<File>,
+        frameIds: Set<String>,
+        hours: Float,
+        autoFrame: Boolean,
+        progress: (String) -> Unit,
+    ): String = withContext(Dispatchers.IO) {
+        val cfg = Store.load(ctx)
+        val frames = cfg.frames.filter { frameIds.contains(it.id) }
+        if (frames.isEmpty() || files.isEmpty()) throw IOException("Elige al menos una foto y un cuadro")
+
+        // Centro de interés de cada foto, para no cortar caras al pasar a vertical.
+        val focus = ArrayList<Pair<Float, Float>>()
+        for (f in files) focus.add(Pair(0.5f, 0.5f))
+        if (autoFrame && cfg.geminiKey.isNotBlank()) {
+            var done = 0
+            for (chunk in files.indices.chunked(10)) {
+                progress("Encuadrando con IA… ($done de ${files.size})")
+                try {
+                    val jpegs = chunk.map { Renderer.smallJpeg(files[it], 512) ?: ByteArray(0) }
+                    if (jpegs.all { it.isNotEmpty() }) {
+                        val vets = Gemini.vetImages(cfg, "fotografías personales; solo importa el centro de interés para recortarlas", jpegs)
+                        chunk.forEachIndexed { k, index -> focus[index] = Pair(vets[k].cx, vets[k].cy) }
+                    }
+                } catch (e: Exception) {
+                    Store.log(ctx, "Encuadre con IA falló en un lote (${e.message}); esas fotos van centradas")
+                }
+                done += chunk.size
+            }
+        }
+
+        val look = Looks.current
+        val seconds = (hours * 3600f).toInt().coerceAtLeast(300)
+        val results = coroutineScope {
+            frames.map { frame ->
+                async {
+                    val uploaded = Pusher.rotation(
+                        ctx, frame, files.size, seconds,
+                        { i ->
+                            val bitmap = Renderer.fit(files[i], frame.targetWidth, frame.targetHeight, focus[i].first, focus[i].second, 1f, look)
+                            if (bitmap == null) {
+                                null
+                            } else {
+                                val bytes = Renderer.toJpeg(bitmap)
+                                bitmap.recycle()
+                                bytes
+                            }
+                        },
+                        progress,
+                    )
+                    Pair(frame.name, uploaded)
+                }
+            }.awaitAll()
+        }
+        val ok = results.filter { it.second > 0 }
+        if (ok.isEmpty()) throw IOException("Ningún cuadro aceptó la rotación. Mira ⚙ → Log.")
+        val every = if (hours >= 1f) "${hours.toString().removeSuffix(".0")} h" else "${(hours * 60f).toInt()} min"
+        "Rotación en marcha en ${ok.joinToString(", ") { it.first }}: ${ok[0].second} fotos, cambio cada $every. La hace el propio cuadro."
     }
 
     /** Convierte una escena guardada en envíos, emparejando cada imagen con su cuadro actual. */
