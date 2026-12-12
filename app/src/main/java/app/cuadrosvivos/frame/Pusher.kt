@@ -1,25 +1,83 @@
 package app.cuadrosvivos.frame
 
 import android.content.Context
+import android.os.SystemClock
 import app.cuadrosvivos.data.Frame
 import app.cuadrosvivos.data.Store
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Resultado de un intento de despertar. rssi: señal con que se vio al cuadro (0 si no se le vio).
+ * fatal: no tiene sentido repetirlo (Bluetooth apagado, sin permiso…).
+ */
+class WakeResult(val ok: Boolean, val detail: String, val rssi: Int = 0, val fatal: Boolean = false)
+
+/** Un envío: el cuadro y el JPEG ya compuesto a su medida. */
+class Delivery(val frame: Frame, val jpeg: ByteArray)
+
+/** Cómo acabó un envío; "why" explica el fallo en pocas palabras (puede ir vacío). */
+class Outcome(val ok: Boolean, val why: String)
 
 /** Contacto con un cuadro: despertarlo si duerme, leer su estado y subirle una imagen. */
 object Pusher {
+
+    /** Tiempos del diálogo con los cuadros. La app usa estos; las pruebas los acortan. */
+    class Timing(
+        /** Cada cuánto se mira si el cuadro ya está en la Wi-Fi. */
+        val pollMs: Long = 1500L,
+        /** Espera a que aparezca en la Wi-Fi tras un pulso Bluetooth bueno, antes de repetirlo. */
+        val afterPulseMs: Long = 25_000L,
+        /** Espera tras un intento Bluetooth fallido, antes de repetirlo. */
+        val afterFailMs: Long = 4_000L,
+        /** Tiempo total que se insiste en despertar un cuadro. */
+        val wakeBudgetMs: Long = 85_000L,
+        /** Intentos por Bluetooth como mucho. */
+        val maxRounds: Int = 6,
+        /** Lo máximo que un cuadro ya listo espera a los demás para repintar a la vez. */
+        val syncWaitMs: Long = 45_000L,
+        /** Cada cuánto se le habla mientras espera, para que no se duerma. */
+        val keepAliveMs: Long = 10_000L,
+        /** Pausa antes de reintentar una subida fallida. */
+        val retryPauseMs: Long = 2_000L,
+        /** Veces que se intenta una subida. */
+        val uploadTries: Int = 3,
+    )
+
+    @Volatile
+    var timing: Timing = Timing()
+
+    /** El despertar de verdad: un pulso por Bluetooth. A partir del segundo intento se esmera más. */
+    val bluetooth: suspend (Context, String, Int) -> WakeResult = { ctx, mac, round ->
+        val ok = BleWaker.wake(ctx, mac, round > 1)
+        WakeResult(ok, BleWaker.lastDetail, BleWaker.lastRssi, BleWaker.lastFatal)
+    }
+
+    /** Cómo se despierta un cuadro (contexto, MAC, número de intento). Las pruebas ponen uno simulado. */
+    @Volatile
+    var waker: suspend (Context, String, Int) -> WakeResult = bluetooth
+
     // Cada cuadro tiene su cerrojo, así varios se atienden a la vez. El Bluetooth sí va de uno
     // en uno (son segundos); la espera a la Wi-Fi y la subida, que es lo lento, van en paralelo.
     private val locks = ConcurrentHashMap<String, Mutex>()
     private val bleMutex = Mutex()
 
     private fun lockFor(frameId: String): Mutex = locks.getOrPut(frameId) { Mutex() }
+
+    private fun now(): Long = SystemClock.elapsedRealtime()
 
     /** Copia local de la imagen que muestra cada cuadro, para la miniatura. */
     fun thumbFile(ctx: Context, frameId: String): File {
@@ -48,14 +106,15 @@ object Pusher {
         }
     }
 
-    /** Tras un despertar, espera a que el cuadro vuelva a la Wi-Fi y responda. */
-    private suspend fun waitOnline(client: FrameClient, tries: Int): JSONObject? {
-        repeat(tries) {
-            delay(3000L)
+    /** Mira cada poco si el cuadro ya contesta, durante "millis" como mucho. */
+    private suspend fun waitOnline(client: FrameClient, millis: Long): JSONObject? {
+        val until = now() + millis
+        while (true) {
             val info = client.deviceInfo()
             if (info != null) return info
+            if (now() >= until) return null
+            delay(timing.pollMs)
         }
-        return null
     }
 
     /**
@@ -71,36 +130,109 @@ object Pusher {
         return pool.sortedByDescending { it.rssi }.map { it.mac }.take(4)
     }
 
-    private suspend fun reach(ctx: Context, frame: Frame): JSONObject? {
+    /** Lo que se consiguió al intentar contactar: el estado del cuadro, o por qué no se pudo. */
+    private class Reach(val info: JSONObject?, val why: String)
+
+    /** Consejo según la señal Bluetooth con que se vio (o no) al cuadro. */
+    private fun signalHint(result: WakeResult): String {
+        return when {
+            result.rssi == 0 -> " (no se le ve desde aquí: acerca el móvil al cuadro)"
+            result.rssi <= -85 -> " (señal muy débil, ${result.rssi} dBm: acerca el móvil al cuadro)"
+            else -> " (señal ${result.rssi} dBm)"
+        }
+    }
+
+    /**
+     * Deja el cuadro despierto y contestando. Si ya lo está, vuelve al momento. Si duerme, le
+     * manda el pulso por Bluetooth y espera a que entre en la Wi-Fi; si el pulso falla o el cuadro
+     * no aparece, lo repite (el Bluetooth falla a ratos) hasta agotar el tiempo previsto.
+     */
+    private suspend fun reach(ctx: Context, frame: Frame, say: (String) -> Unit = {}): Reach {
         val client = FrameClient(frame.ip)
         val direct = client.deviceInfo()
-        if (direct != null) return direct
+        if (direct != null) return Reach(direct, "")
+        if (frame.bleMac.isBlank()) return reachUnknown(ctx, frame, client, say)
 
-        if (frame.bleMac.isNotBlank()) {
-            val woke = bleMutex.withLock { BleWaker.wake(ctx, frame.bleMac) }
-            Store.log(ctx, "${frame.name}: despertar por Bluetooth ${if (woke) "OK" else "fallo"} (${BleWaker.lastDetail})")
-            return waitOnline(client, 20)
+        val t = timing
+        val started = now()
+        val deadline = started + t.wakeBudgetMs
+        var round = 0
+        var pulses = 0
+        var last = WakeResult(false, "sin intentos")
+        while (true) {
+            round++
+            say(
+                if (round == 1) {
+                    "${frame.name}: despertándolo por Bluetooth…"
+                } else {
+                    "${frame.name}: aún no despierta; nuevo intento por Bluetooth ($round)…"
+                },
+            )
+            val asked = now()
+            var awake: JSONObject? = null
+            val result = bleMutex.withLock {
+                // Si tuvo que esperar su turno de Bluetooth, puede que entretanto ya haya despertado.
+                if (now() - asked > 1500L) awake = client.deviceInfo()
+                if (awake == null) waker(ctx, frame.bleMac, round) else null
+            }
+            val already = awake
+            if (already != null) return Reach(already, "")
+            last = result ?: WakeResult(false, "sin intento")
+            if (last.ok) pulses++
+            val tag = if (round > 1) " · intento $round" else ""
+            Store.log(ctx, "${frame.name}: despertar por Bluetooth ${if (last.ok) "OK" else "fallo"} (${last.detail})$tag")
+
+            val left = deadline - now()
+            val wait = if (last.ok) {
+                // Tras un pulso bueno se le da siempre un rato para entrar en la Wi-Fi.
+                maxOf(minOf(t.afterPulseMs, left), t.afterPulseMs / 2L)
+            } else {
+                minOf(t.afterFailMs, maxOf(left, 0L))
+            }
+            val info = waitOnline(client, wait)
+            if (info != null) {
+                Store.log(ctx, "${frame.name}: en la Wi-Fi a los ${(now() - started) / 1000L} s de empezar a despertarlo")
+                return Reach(info, "")
+            }
+            if (last.fatal || round >= t.maxRounds) break
+            if (now() >= deadline && round >= 2) break
         }
+        val secs = (now() - started) / 1000L
+        Store.log(
+            ctx,
+            "${frame.name}: sigue sin contestar tras $secs s y $round intento(s) por Bluetooth, $pulses con pulso confirmado; " +
+                "última consulta por Wi-Fi: ${client.lastError}",
+        )
+        // Para el aviso en pantalla, corto; el detalle queda en el registro.
+        val why = when {
+            last.fatal -> "no se le puede despertar: ${last.detail}"
+            pulses == 0 -> "no se le pudo despertar por Bluetooth${signalHint(last)}"
+            else -> "recibió el pulso Bluetooth pero no apareció en la Wi-Fi"
+        }
+        return Reach(null, why)
+    }
 
-        // Sin MAC: se prueban las candidatas una a una; la que consiga despertarlo es la suya y se guarda.
+    /** Cuadro dormido del que aún no se sabe la MAC: se prueban las candidatas; la que lo despierte es la suya. */
+    private suspend fun reachUnknown(ctx: Context, frame: Frame, client: FrameClient, say: (String) -> Unit): Reach {
+        say("${frame.name}: dormido y sin Bluetooth configurado; buscándolo por su nombre…")
         val candidates = guessMacs(ctx, frame)
         if (candidates.isEmpty()) {
             Store.log(ctx, "${frame.name}: dormido y sin MAC Bluetooth; ningún dispositivo cercano coincide con su nombre (${BleWaker.lastDetail})")
-            return null
+            return Reach(null, "")
         }
         for (mac in candidates) {
-            val woke = bleMutex.withLock { BleWaker.wake(ctx, mac) }
-            Store.log(ctx, "${frame.name}: probando $mac: ${if (woke) "pulso enviado" else "fallo"} (${BleWaker.lastDetail})")
-            if (!woke) continue
-            val info = waitOnline(client, 10)
+            val result = bleMutex.withLock { waker(ctx, mac, 1) }
+            Store.log(ctx, "${frame.name}: probando $mac: ${if (result.ok) "pulso enviado" else "fallo"} (${result.detail})")
+            if (!result.ok) continue
+            val info = waitOnline(client, timing.afterPulseMs)
             if (info != null) {
                 Store.updateFrame(ctx, frame.id) { it.copy(bleMac = mac.uppercase()) }
                 Store.log(ctx, "${frame.name}: MAC Bluetooth aprendida ($mac)")
-                return info
+                return Reach(info, "")
             }
         }
         Store.log(ctx, "${frame.name}: ninguna candidata lo despertó")
-        return null
+        return Reach(null, "")
     }
 
     private fun saveInfo(ctx: Context, frame: Frame, info: JSONObject) {
@@ -115,9 +247,10 @@ object Pusher {
 
     suspend fun probe(ctx: Context, frame: Frame): String = withContext(Dispatchers.IO) {
         lockFor(frame.id).withLock {
-            val info = reach(ctx, frame)
+            val reached = reach(ctx, frame)
+            val info = reached.info
             if (info == null) {
-                "${frame.name}: no responde"
+                if (reached.why.isBlank()) "${frame.name}: no responde" else "${frame.name}: no responde · ${reached.why}"
             } else {
                 saveInfo(ctx, frame, info)
                 refreshThumb(ctx, frame, info)
@@ -129,91 +262,175 @@ object Pusher {
         }
     }
 
-    /** Sube y muestra el JPEG. Devuelve true si el cuadro lo aceptó. */
-    suspend fun push(ctx: Context, frame: Frame, jpeg: ByteArray): Boolean = withContext(Dispatchers.IO) {
-        lockFor(frame.id).withLock {
-            val info = reach(ctx, frame)
-            if (info == null) {
-                Store.log(ctx, "${frame.name}: no responde")
-                false
-            } else {
-                saveInfo(ctx, frame, info)
-                val client = FrameClient(frame.ip)
-                val filename = "cv_${System.currentTimeMillis() / 1000L}.jpg"
-                val ok = client.upload(jpeg, filename, true)
-                if (ok) {
-                    if (frame.lastFile.isNotBlank()) client.delete(frame.lastFile)
-                    Store.updateFrame(ctx, frame.id) { it.copy(lastFile = filename) }
-                    thumbFile(ctx, frame.id).writeBytes(jpeg)
-                    History.add(ctx, frame.id, jpeg)
-                    Store.log(ctx, "${frame.name}: imagen enviada (${jpeg.size / 1024} KB)")
-                } else {
-                    Store.log(ctx, "${frame.name}: fallo al subir la imagen")
-                }
-                ok
-            }
+    /** Hace una llamada larga al cuadro de forma que, si se cancela el envío, se corte al momento. */
+    private suspend fun <T> abortable(client: FrameClient, work: () -> T): T = coroutineScope {
+        val task = async(Dispatchers.IO) { work() }
+        try {
+            task.await()
+        } catch (e: CancellationException) {
+            client.abort()
+            throw e
         }
     }
 
     /**
-     * Fase 1 del envío sincronizado: despierta el cuadro y le deja la imagen guardada sin
-     * mostrarla. Devuelve el nombre con que quedó, o null si no se pudo.
+     * Sube un fichero al cuadro, con reintentos. Si una subida falla se le pregunta al cuadro:
+     * puede que la imagen sí llegara y solo se perdiera la respuesta (entonces no se repite), o
+     * que se haya dormido a mitad, y entonces se le vuelve a despertar antes de reintentar.
      */
-    suspend fun stage(ctx: Context, frame: Frame, jpeg: ByteArray): String? = withContext(Dispatchers.IO) {
-        lockFor(frame.id).withLock {
-            val info = reach(ctx, frame)
+    private suspend fun put(
+        ctx: Context,
+        frame: Frame,
+        client: FrameClient,
+        jpeg: ByteArray,
+        name: String,
+        showNow: Boolean,
+        gallery: String,
+        quiet: Boolean,
+    ): Outcome {
+        val t = timing
+        val kb = jpeg.size / 1024
+        var attempt = 0
+        var why = ""
+        var gone = false
+        while (attempt < t.uploadTries) {
+            attempt++
+            val began = now()
+            val ok = abortable(client) { client.upload(jpeg, name, showNow, gallery) }
+            val secs = (now() - began) / 1000L
+            if (ok) {
+                val reply = client.lastReply
+                val odd = if (reply.isNotBlank() && !reply.replace(" ", "").contains("\"status\":100")) "; respuesta del cuadro: $reply" else ""
+                val tag = if (attempt > 1) " · al intento $attempt" else ""
+                if (!quiet || attempt > 1 || odd.isNotBlank()) {
+                    Store.log(ctx, "${frame.name}: imagen enviada ($kb KB en $secs s$odd)$tag")
+                }
+                return Outcome(true, "")
+            }
+            why = client.lastError
+            Store.log(ctx, "${frame.name}: fallo al subir la imagen ($kb KB, a los $secs s): $why")
+            if (attempt >= t.uploadTries) break
+            delay(t.retryPauseMs)
+            val info = client.deviceInfo() ?: reach(ctx, frame).info
             if (info == null) {
-                Store.log(ctx, "${frame.name}: no responde")
+                gone = true
+                break
+            }
+            if (showNow && info.optString("image").endsWith("/$name")) {
+                Store.log(ctx, "${frame.name}: el cuadro ya tiene puesta la imagen (solo se perdió su respuesta); no se reenvía")
+                return Outcome(true, "")
+            }
+        }
+        Store.log(ctx, "${frame.name}: no se pudo subir la imagen tras $attempt intento(s); último motivo: $why")
+        return Outcome(false, if (gone) "dejó de contestar a mitad del envío" else "no aceptó la imagen")
+    }
+
+    /** Lo máximo que este cuadro puede esperar a los demás sin arriesgarse a dormirse por inactividad. */
+    private fun syncWait(info: JSONObject): Long {
+        val idle = info.optInt("max_idle", 0)
+        if (idle <= 0) return timing.syncWaitMs
+        return minOf(timing.syncWaitMs, maxOf(0L, (idle - 40) * 1000L))
+    }
+
+    /** Espera a que se abra la puerta, hablándole al cuadro de vez en cuando para que no se duerma. */
+    private suspend fun hold(client: FrameClient, gate: CompletableDeferred<Unit>, maxMs: Long) {
+        val until = now() + maxMs
+        while (!gate.isCompleted) {
+            val left = until - now()
+            if (left <= 0L) return
+            withTimeoutOrNull(minOf(left, timing.keepAliveMs)) { gate.await() }
+            if (!gate.isCompleted && until - now() > 0L) client.deviceInfo()
+        }
+    }
+
+    /** El envío a un cuadro: despertarlo, esperar a los demás si hace falta y subirle la imagen. */
+    private suspend fun deliver(
+        ctx: Context,
+        delivery: Delivery,
+        gate: CompletableDeferred<Unit>?,
+        awake: () -> Unit,
+        say: (String) -> Unit,
+    ): Outcome {
+        val frame = delivery.frame
+        val reached = try {
+            reach(ctx, frame, say)
+        } finally {
+            // Despierto o dado por perdido, este cuadro ya no hace esperar a los demás.
+            awake()
+        }
+        val info = reached.info
+        if (info == null) {
+            Store.log(ctx, "${frame.name}: no responde")
+            return Outcome(false, reached.why)
+        }
+        saveInfo(ctx, frame, info)
+        val client = FrameClient(frame.ip)
+        if (gate != null && !gate.isCompleted) {
+            say("${frame.name} está listo; esperando a los demás para que repinten a la vez…")
+            hold(client, gate, syncWait(info))
+            // Si se agotó su espera, él y los que ya estén listos salen juntos; el resto, al llegar.
+            gate.complete(Unit)
+        }
+        say("Enviando la imagen a ${frame.name}…")
+        val filename = "cv_${System.currentTimeMillis() / 1000L}.jpg"
+        val outcome = put(ctx, frame, client, delivery.jpeg, filename, true, FrameClient.GALLERY, false)
+        if (outcome.ok) {
+            val previous = Store.load(ctx).frames.firstOrNull { it.id == frame.id }?.lastFile ?: ""
+            Store.updateFrame(ctx, frame.id) { it.copy(lastFile = filename) }
+            thumbFile(ctx, frame.id).writeBytes(delivery.jpeg)
+            History.add(ctx, frame.id, delivery.jpeg)
+            if (previous.isNotBlank() && previous != filename) client.delete(previous)
+        }
+        return outcome
+    }
+
+    /**
+     * Envía a cada cuadro su imagen. Primero se despiertan todos; los que ya están listos esperan
+     * (un tiempo limitado) a los demás y entonces la imagen sale hacia todos a la vez, para que
+     * repinten juntos. La subida es siempre la directa, "subir y mostrar". Devuelve, por id de
+     * cuadro, cómo acabó. onDone avisa según termina cada uno.
+     */
+    suspend fun sendAll(
+        ctx: Context,
+        list: List<Delivery>,
+        say: (String) -> Unit = {},
+        onDone: (String, Boolean) -> Unit = { _, _ -> },
+    ): Map<String, Outcome> = withContext(Dispatchers.IO) {
+        val out = ConcurrentHashMap<String, Outcome>()
+        val gate = if (list.size > 1) CompletableDeferred<Unit>() else null
+        val waking = AtomicInteger(list.size)
+        coroutineScope {
+            list.map { delivery ->
+                async {
+                    val outcome = lockFor(delivery.frame.id).withLock {
+                        deliver(ctx, delivery, gate, { if (waking.decrementAndGet() <= 0) gate?.complete(Unit) }, say)
+                    }
+                    out[delivery.frame.id] = outcome
+                    onDone(delivery.frame.id, outcome.ok)
+                }
+            }.awaitAll()
+        }
+        out
+    }
+
+    /** Envía una imagen a un solo cuadro. */
+    suspend fun send(ctx: Context, frame: Frame, jpeg: ByteArray): Boolean {
+        return sendAll(ctx, listOf(Delivery(frame, jpeg)))[frame.id]?.ok == true
+    }
+
+    /**
+     * Imágenes guardadas en el cuadro (las que puso la app de BLOOMIN8), como (ruta, fecha).
+     * Devuelve null si el cuadro no respondió.
+     */
+    suspend fun listImages(ctx: Context, frame: Frame): List<Pair<String, Long>>? = withContext(Dispatchers.IO) {
+        lockFor(frame.id).withLock {
+            val info = reach(ctx, frame).info
+            if (info == null) {
+                Store.log(ctx, "${frame.name}: no responde; no se pueden leer sus imágenes")
                 null
             } else {
                 saveInfo(ctx, frame, info)
-                val filename = "cv_${System.currentTimeMillis() / 1000L}_${frame.id.take(4)}.jpg"
-                if (FrameClient(frame.ip).upload(jpeg, filename, false)) {
-                    filename
-                } else {
-                    Store.log(ctx, "${frame.name}: fallo al subir la imagen")
-                    null
-                }
-            }
-        }
-    }
-
-    /**
-     * Fase 2: ordena mostrar la imagen ya subida. Como todos los cuadros la tienen lista, la
-     * orden llega a todos casi a la vez y repintan juntos. Si falla, se reenvía de forma directa.
-     */
-    suspend fun reveal(ctx: Context, frame: Frame, filename: String, jpeg: ByteArray): Boolean = withContext(Dispatchers.IO) {
-        lockFor(frame.id).withLock {
-            val client = FrameClient(frame.ip)
-            var ok = client.show("/gallerys/${FrameClient.GALLERY}/$filename")
-            if (!ok) {
-                Store.log(ctx, "${frame.name}: la orden de mostrar falló; se reenvía la imagen directamente")
-                val info = reach(ctx, frame)
-                ok = info != null && client.upload(jpeg, filename, true)
-            }
-            if (ok) {
-                val previous = Store.load(ctx).frames.firstOrNull { it.id == frame.id }?.lastFile ?: ""
-                if (previous.isNotBlank() && previous != filename) client.delete(previous)
-                Store.updateFrame(ctx, frame.id) { it.copy(lastFile = filename) }
-                thumbFile(ctx, frame.id).writeBytes(jpeg)
-                History.add(ctx, frame.id, jpeg)
-                Store.log(ctx, "${frame.name}: imagen mostrada (${jpeg.size / 1024} KB)")
-            } else {
-                Store.log(ctx, "${frame.name}: no se pudo mostrar la imagen")
-            }
-            ok
-        }
-    }
-
-    /** Imágenes guardadas en el cuadro (las que puso la app de BLOOMIN8), como (ruta, fecha). */
-    suspend fun listImages(ctx: Context, frame: Frame): List<Pair<String, Long>> = withContext(Dispatchers.IO) {
-        lockFor(frame.id).withLock {
-            val info = reach(ctx, frame)
-            val out = ArrayList<Pair<String, Long>>()
-            if (info == null) {
-                Store.log(ctx, "${frame.name}: no responde; no se pueden leer sus imágenes")
-            } else {
-                saveInfo(ctx, frame, info)
+                val out = ArrayList<Pair<String, Long>>()
                 val client = FrameClient(frame.ip)
                 for (gallery in client.galleries()) {
                     for (entry in client.images(gallery, 60)) {
@@ -221,8 +438,8 @@ object Pusher {
                     }
                 }
                 Store.log(ctx, "${frame.name}: ${out.size} imágenes guardadas en el cuadro")
+                out
             }
-            out
         }
     }
 
@@ -242,27 +459,48 @@ object Pusher {
         progress: (String) -> Unit,
     ): Int = withContext(Dispatchers.IO) {
         lockFor(frame.id).withLock {
-            val info = reach(ctx, frame)
+            val info = reach(ctx, frame, progress).info
             if (info == null) {
                 Store.log(ctx, "${frame.name}: no responde; no se pudo crear la rotación")
                 0
             } else {
                 saveInfo(ctx, frame, info)
                 val client = FrameClient(frame.ip)
-                client.resetGallery(ROTATION_GALLERY)
+                if (!client.resetGallery(ROTATION_GALLERY)) {
+                    Store.log(ctx, "${frame.name}: no se pudo preparar la galería de la rotación (${client.lastError})")
+                }
                 var uploaded = 0
                 var firstJpeg: ByteArray? = null
+                var firstName = ""
                 for (i in 0 until count) {
                     progress("${frame.name}: subiendo foto ${i + 1} de $count…")
                     val jpeg = produce(i) ?: continue
                     val name = "r_%03d.jpg".format(i)
-                    if (client.upload(jpeg, name, false, ROTATION_GALLERY)) {
+                    val outcome = put(ctx, frame, client, jpeg, name, false, ROTATION_GALLERY, true)
+                    if (outcome.ok) {
                         uploaded++
-                        if (firstJpeg == null) firstJpeg = jpeg
+                        if (firstJpeg == null) {
+                            firstJpeg = jpeg
+                            firstName = name
+                        }
+                    } else {
+                        // Si el cuadro ha dejado de aceptar fotos, insistir con las demás solo gasta batería.
+                        Store.log(ctx, "${frame.name}: la foto ${i + 1} de $count no se pudo subir; se deja la rotación con las $uploaded anteriores")
+                        break
                     }
                 }
-                val started = uploaded > 0 && client.showGallery(ROTATION_GALLERY, seconds)
-                Store.log(ctx, "${frame.name}: rotación de $uploaded fotos cada $seconds s: ${if (started) "en marcha" else "no arrancó"}")
+                var started = false
+                if (uploaded > 0) {
+                    started = client.showGallery(ROTATION_GALLERY, seconds, firstName)
+                    if (!started) {
+                        // Puede haberse dormido mientras se preparaban las fotos: un segundo intento tras despertarlo.
+                        val why = client.lastError
+                        Store.log(ctx, "${frame.name}: la orden de rotar falló ($why); se reintenta")
+                        if (reach(ctx, frame, progress).info != null) started = client.showGallery(ROTATION_GALLERY, seconds, firstName)
+                    }
+                }
+                val result = if (started) "en marcha" else "no arrancó" + if (uploaded > 0) " (${client.lastError})" else ""
+                Store.log(ctx, "${frame.name}: rotación de $uploaded fotos cada $seconds s: $result")
                 val shown = firstJpeg
                 if (started && shown != null) thumbFile(ctx, frame.id).writeBytes(shown)
                 if (started) uploaded else 0

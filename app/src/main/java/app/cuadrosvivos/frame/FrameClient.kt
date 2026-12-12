@@ -1,17 +1,45 @@
 package app.cuadrosvivos.frame
 
+import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 /** Cliente de la API HTTP local del cuadro (openapi.yaml del componente oficial). */
 class FrameClient(private val ip: String) {
+
+    /** Por qué falló la última llamada, para el registro. Vacío si fue bien. */
+    @Volatile
+    var lastError: String = ""
+        private set
+
+    /** Lo que contestó el cuadro a la última subida aceptada (recortado). */
+    @Volatile
+    var lastReply: String = ""
+        private set
+
+    @Volatile
+    private var inFlight: Call? = null
+
+    /** Corta la llamada en curso (una subida, por ejemplo) cuando el usuario cancela. */
+    fun abort() {
+        try {
+            inFlight?.cancel()
+        } catch (e: Exception) {
+            // ya había terminado
+        }
+    }
 
     /** Dirección base del cuadro. Admite la IP sola (puerto 80) o "host:puerto". */
     private fun url(path: String): HttpUrl.Builder {
@@ -23,27 +51,68 @@ class FrameClient(private val ip: String) {
         return builder.addPathSegments(path)
     }
 
+    /** Traduce un fallo de red a algo que se entienda al leer el registro. */
+    private fun explain(e: Exception): String {
+        val msg = (e.message ?: "").replace('\n', ' ').take(110)
+        return when {
+            e is IllegalArgumentException -> "dirección no válida"
+            e is SocketTimeoutException && msg.contains("connect", ignoreCase = true) -> "no está en la red ($msg)"
+            e is SocketTimeoutException -> "conectó pero no contestó a tiempo ($msg)"
+            e is NoRouteToHostException -> "no está en la red ($msg)"
+            e is ConnectException -> "no está en la red ($msg)"
+            msg.contains("Canceled") -> "cancelado"
+            else -> "${e.javaClass.simpleName}: $msg"
+        }
+    }
+
+    /**
+     * Hace la llamada y pasa la respuesta a "read". Ante cualquier fallo apunta el motivo en
+     * lastError y devuelve null. "read" devuelve null si la respuesta no vale.
+     */
+    private fun <T> run(client: OkHttpClient, build: () -> Request, read: (Response) -> T?): T? {
+        return try {
+            val call = client.newCall(build())
+            inFlight = call
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val body = try {
+                        resp.body?.string() ?: ""
+                    } catch (e: Exception) {
+                        ""
+                    }
+                    lastError = ("HTTP ${resp.code} " + body.replace('\n', ' ').take(80)).trim()
+                    null
+                } else {
+                    val out = read(resp)
+                    if (out != null) lastError = ""
+                    out
+                }
+            }
+        } catch (e: Exception) {
+            lastError = explain(e)
+            null
+        } finally {
+            inFlight = null
+        }
+    }
+
     /** GET /deviceInfo; null si el cuadro no responde (dormido o fuera de la red). */
-    fun deviceInfo(): JSONObject? = fetchInfo(http)
+    fun deviceInfo(): JSONObject? = fetchInfo(status)
 
     /** Igual que deviceInfo pero con espera muy corta, para barrer la red. */
     fun quickInfo(): JSONObject? = fetchInfo(quick)
 
     private fun fetchInfo(client: OkHttpClient): JSONObject? {
-        return try {
-            val req = Request.Builder().url(url("deviceInfo").build()).build()
-            client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string()
-                if (resp.isSuccessful && body != null) {
-                    val json = JSONObject(body)
-                    // Solo se acepta si tiene la forma de un cuadro BLOOMIN8.
-                    if (json.has("width") && json.has("height") && json.has("battery")) json else null
-                } else {
-                    null
-                }
+        return run(client, { Request.Builder().url(url("deviceInfo").build()).build() }) { resp ->
+            val body = resp.body?.string()
+            val json = if (body != null) JSONObject(body) else null
+            // Solo se acepta si tiene la forma de un cuadro BLOOMIN8.
+            if (json != null && json.has("width") && json.has("height") && json.has("battery")) {
+                json
+            } else {
+                lastError = "en esa dirección contesta algo que no es un cuadro"
+                null
             }
-        } catch (e: Exception) {
-            null
         }
     }
 
@@ -52,145 +121,188 @@ class FrameClient(private val ip: String) {
      * Esta ruta no está documentada en la API: si el cuadro no la sirve, devuelve null.
      */
     fun fetchImage(path: String): ByteArray? {
-        return try {
-            val u = url(path.trim().trimStart('/')).build()
-            http.newCall(Request.Builder().url(u).build()).execute().use { resp ->
-                val body = resp.body
-                val type = resp.header("Content-Type") ?: ""
-                if (!resp.isSuccessful || body == null || type.contains("json") || type.contains("html")) {
-                    null
+        return run(transfer, { Request.Builder().url(url(path.trim().trimStart('/')).build()).build() }) { resp ->
+            val body = resp.body
+            val type = resp.header("Content-Type") ?: ""
+            if (body == null || type.contains("json") || type.contains("html")) {
+                lastError = "lo que devuelve no es una imagen ($type)"
+                null
+            } else {
+                val bytes = body.bytes()
+                if (bytes.size > 2000) {
+                    bytes
                 } else {
-                    val bytes = body.bytes()
-                    if (bytes.size > 2000) bytes else null
+                    lastError = "lo que devuelve no es una imagen (${bytes.size} bytes)"
+                    null
                 }
             }
-        } catch (e: Exception) {
-            null
         }
     }
 
-    /** POST /upload con show_now=1: sube el JPEG y lo muestra de inmediato. */
+    /** POST /upload: sube el JPEG y, con showNow, el cuadro lo muestra de inmediato. */
     fun upload(jpeg: ByteArray, filename: String, showNow: Boolean, gallery: String = GALLERY): Boolean {
-        return try {
-            val body = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("image", filename, jpeg.toRequestBody("image/jpeg".toMediaType()))
-                .build()
-            val u = url("upload")
-                .addQueryParameter("filename", filename)
-                .addQueryParameter("gallery", gallery)
-                .addQueryParameter("show_now", if (showNow) "1" else "0")
-                .build()
-            http.newCall(Request.Builder().url(u).post(body).build()).execute().use { it.isSuccessful }
-        } catch (e: Exception) {
-            false
+        val reply = run(
+            uploader,
+            {
+                val body = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("image", filename, jpeg.toRequestBody("image/jpeg".toMediaType()))
+                    .build()
+                val u = url("upload")
+                    .addQueryParameter("filename", filename)
+                    .addQueryParameter("gallery", gallery)
+                    .addQueryParameter("show_now", if (showNow) "1" else "0")
+                    .build()
+                Request.Builder().url(u).post(body).build()
+            },
+        ) { resp ->
+            // La imagen ya está aceptada (HTTP 200). El texto de la respuesta solo interesa para el
+            // registro, y se lee únicamente si el cuadro dice cuánto ocupa: así nunca se queda esperando.
+            val body = resp.body
+            val length = body?.contentLength() ?: -1L
+            try {
+                if (body != null && length in 1L..4096L) body.string() else ""
+            } catch (e: Exception) {
+                ""
+            }
         }
+        if (reply == null) return false
+        lastReply = reply.replace('\n', ' ').take(90)
+        return true
     }
 
     /** POST /show: muestra una imagen que ya está guardada en el cuadro. */
     fun show(path: String): Boolean {
-        return try {
-            val payload = JSONObject().put("play_type", 0).put("image", path)
-            val body = payload.toString().toRequestBody("application/json".toMediaType())
-            http.newCall(Request.Builder().url(url("show").build()).post(body).build()).execute().use { it.isSuccessful }
-        } catch (e: Exception) {
-            false
-        }
+        return order(JSONObject().put("play_type", 0).put("image", path))
+    }
+
+    /**
+     * POST /show con play_type 1: el propio cuadro va cambiando entre las imágenes de la galería.
+     * "first" es el nombre del fichero por el que empezar, como lo manda el componente oficial.
+     */
+    fun showGallery(gallery: String, seconds: Int, first: String = ""): Boolean {
+        val payload = JSONObject().put("play_type", 1).put("gallery", gallery).put("duration", seconds)
+        if (first.isNotBlank()) payload.put("image", first)
+        return order(payload)
+    }
+
+    private fun order(payload: JSONObject): Boolean {
+        val done = run(
+            transfer,
+            {
+                val body = payload.toString().toRequestBody("application/json".toMediaType())
+                Request.Builder().url(url("show").build()).post(body).build()
+            },
+        ) { true }
+        return done == true
     }
 
     /** DELETE y PUT /gallery: deja una galería vacía y recién creada con ese nombre. */
     fun resetGallery(name: String): Boolean {
-        return try {
-            val u = url("gallery").addQueryParameter("name", name).build()
-            http.newCall(Request.Builder().url(u).delete().build()).execute().close()
-            val empty = ByteArray(0).toRequestBody(null)
-            http.newCall(Request.Builder().url(u).put(empty).build()).execute().use { it.isSuccessful }
-        } catch (e: Exception) {
-            false
-        }
-    }
-
-    /** POST /show con play_type 1: el propio cuadro va cambiando entre las imágenes de la galería. */
-    fun showGallery(gallery: String, seconds: Int): Boolean {
-        return try {
-            val payload = JSONObject().put("play_type", 1).put("gallery", gallery).put("duration", seconds)
-            val body = payload.toString().toRequestBody("application/json".toMediaType())
-            http.newCall(Request.Builder().url(url("show").build()).post(body).build()).execute().use { it.isSuccessful }
-        } catch (e: Exception) {
-            false
-        }
+        // Si la galería no existía, el borrado falla y no pasa nada: lo que cuenta es crearla.
+        run(transfer, { Request.Builder().url(url("gallery").addQueryParameter("name", name).build()).delete().build() }) { true }
+        val made = run(
+            transfer,
+            {
+                val empty = ByteArray(0).toRequestBody(null)
+                Request.Builder().url(url("gallery").addQueryParameter("name", name).build()).put(empty).build()
+            },
+        ) { true }
+        return made == true
     }
 
     /** GET /gallery/list: nombres de las galerías guardadas en el cuadro. */
     fun galleries(): List<String> {
-        return try {
-            http.newCall(Request.Builder().url(url("gallery/list").build()).build()).execute().use { resp ->
-                val text = resp.body?.string()
-                val out = ArrayList<String>()
-                if (resp.isSuccessful && text != null) {
-                    val arr = JSONArray(text)
-                    for (i in 0 until arr.length()) {
-                        val name = arr.optJSONObject(i)?.optString("name") ?: ""
-                        if (name.isNotBlank()) out.add(name)
-                    }
+        val found = run(transfer, { Request.Builder().url(url("gallery/list").build()).build() }) { resp ->
+            val out = ArrayList<String>()
+            val text = resp.body?.string()
+            if (text != null) {
+                val arr = JSONArray(text)
+                for (i in 0 until arr.length()) {
+                    val name = arr.optJSONObject(i)?.optString("name") ?: ""
+                    if (name.isNotBlank()) out.add(name)
                 }
-                out
             }
-        } catch (e: Exception) {
-            emptyList()
+            out
         }
+        return found ?: emptyList()
     }
 
     /** GET /gallery: imágenes de una galería, como pares (nombre, fecha). */
     fun images(gallery: String, limit: Int): List<Pair<String, Long>> {
-        return try {
-            val u = url("gallery")
-                .addQueryParameter("gallery_name", gallery)
-                .addQueryParameter("offset", "0")
-                .addQueryParameter("limit", limit.toString())
-                .build()
-            http.newCall(Request.Builder().url(u).build()).execute().use { resp ->
-                val text = resp.body?.string()
-                val out = ArrayList<Pair<String, Long>>()
-                if (resp.isSuccessful && text != null) {
-                    val data = JSONObject(text).optJSONArray("data") ?: JSONArray()
-                    for (i in 0 until data.length()) {
-                        val item = data.optJSONObject(i) ?: continue
-                        val name = item.optString("name")
-                        if (name.isNotBlank()) out.add(Pair(name, item.optLong("time", 0L)))
-                    }
+        val found = run(
+            transfer,
+            {
+                val u = url("gallery")
+                    .addQueryParameter("gallery_name", gallery)
+                    .addQueryParameter("offset", "0")
+                    .addQueryParameter("limit", limit.toString())
+                    .build()
+                Request.Builder().url(u).build()
+            },
+        ) { resp ->
+            val out = ArrayList<Pair<String, Long>>()
+            val text = resp.body?.string()
+            if (text != null) {
+                val data = JSONObject(text).optJSONArray("data") ?: JSONArray()
+                for (i in 0 until data.length()) {
+                    val item = data.optJSONObject(i) ?: continue
+                    val name = item.optString("name")
+                    if (name.isNotBlank()) out.add(Pair(name, item.optLong("time", 0L)))
                 }
-                out
             }
-        } catch (e: Exception) {
-            emptyList()
+            out
         }
+        return found ?: emptyList()
     }
 
-    /** POST /image/delete: borra la imagen anterior para no llenar la memoria del cuadro. */
+    /** POST /image/delete: borra la imagen anterior para no llenar la memoria del cuadro. No es crítico. */
     fun delete(filename: String) {
-        try {
-            val u = url("image/delete")
-                .addQueryParameter("image", filename)
-                .addQueryParameter("gallery", GALLERY)
-                .build()
-            val empty = ByteArray(0).toRequestBody(null)
-            http.newCall(Request.Builder().url(u).post(empty).build()).execute().close()
-        } catch (e: Exception) {
-            // no crítico
-        }
+        run(
+            status,
+            {
+                val u = url("image/delete")
+                    .addQueryParameter("image", filename)
+                    .addQueryParameter("gallery", GALLERY)
+                    .build()
+                Request.Builder().url(u).post(ByteArray(0).toRequestBody(null)).build()
+            },
+        ) { true }
     }
 
     companion object {
         const val GALLERY = "default"
 
-        private val http: OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .writeTimeout(120, TimeUnit.SECONDS)
+        // Las conexiones se sueltan a los pocos segundos: un cuadro que se duerme no cierra la
+        // suya, y reutilizarla después dejaría la llamada colgada hasta agotar la espera.
+        private val pool = ConnectionPool(4, 5, TimeUnit.SECONDS)
+
+        /** Consultas breves: si el cuadro no contesta enseguida es que duerme o está ocupado. */
+        private val status: OkHttpClient = OkHttpClient.Builder()
+            .connectionPool(pool)
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .build()
+
+        /** Subidas, descargas y órdenes, que pueden tardar (el cuadro es lento con ficheros grandes). */
+        private val transfer: OkHttpClient = status.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(45, TimeUnit.SECONDS)
+            .build()
+
+        /**
+         * Subidas de imágenes. Sin el reintento automático de la librería: si una subida falla se
+         * decide aquí qué hacer (preguntar al cuadro, despertarlo, repetir) y queda en el registro,
+         * en vez de reenviarse a escondidas y hacer repintar al cuadro dos veces.
+         */
+        private val uploader: OkHttpClient = transfer.newBuilder()
+            .retryOnConnectionFailure(false)
             .build()
 
         private val quick: OkHttpClient = OkHttpClient.Builder()
+            .connectionPool(pool)
             .connectTimeout(700, TimeUnit.MILLISECONDS)
             .readTimeout(2, TimeUnit.SECONDS)
             .build()

@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.os.SystemClock
 import android.util.Base64
 import androidx.test.platform.app.InstrumentationRegistry
 import app.cuadrosvivos.ai.Gemini
@@ -15,12 +16,15 @@ import app.cuadrosvivos.data.Config
 import app.cuadrosvivos.data.Frame
 import app.cuadrosvivos.data.Store
 import app.cuadrosvivos.engine.Looks
+import app.cuadrosvivos.frame.Pusher
+import app.cuadrosvivos.frame.WakeResult
 import app.cuadrosvivos.ui.Wall
 import app.cuadrosvivos.update.SelfUpdate
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,7 +37,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
-/** Una petición recibida por un servidor simulado. seq: orden global en que se terminó de atender. */
+/**
+ * Una petición recibida por un servidor simulado. seq: orden global en que se terminó de atender;
+ * at: instante en que se atendió (reloj del sistema desde el arranque, en milisegundos).
+ */
 class Hit(
     val seq: Int,
     val method: String,
@@ -41,6 +48,7 @@ class Hit(
     val query: Map<String, String>,
     val json: JSONObject?,
     val note: String = "",
+    val at: Long = SystemClock.elapsedRealtime(),
 )
 
 /** Orden global de las peticiones atendidas por todos los servidores simulados. */
@@ -182,6 +190,19 @@ object Lab {
         ImageSearch.braveUrl = "$NADIE/brave/images"
         Pollinations.baseUrl = "$NADIE/pollinations"
         SelfUpdate.releaseUrl = "$NADIE/release"
+        // Los mismos pasos que en la app, con esperas cortas; y sin tocar el Bluetooth del emulador.
+        Pusher.timing = Pusher.Timing(
+            pollMs = 100L,
+            afterPulseMs = 3000L,
+            afterFailMs = 300L,
+            wakeBudgetMs = 5000L,
+            maxRounds = 6,
+            syncWaitMs = 4000L,
+            keepAliveMs = 500L,
+            retryPauseMs = 150L,
+            uploadTries = 3,
+        )
+        Pusher.waker = { _, _, _ -> WakeResult(false, "sin Bluetooth en las pruebas", 0, true) }
         Looks.load(ctx)
         Wall.text = ""
         Wall.busy = false
@@ -223,6 +244,18 @@ object Lab {
         }
         Looks.load(ctx)
         return cfg
+    }
+
+    /**
+     * Pone un Bluetooth simulado: el pulso llega al cuadro simulado que esté dado de alta con esa
+     * MAC (se busca por su dirección), y a los demás no se les ve.
+     */
+    fun bluetooth(vararg frames: FakeFrame) {
+        Pusher.waker = { context, mac, _ ->
+            val known = Store.load(context).frames.firstOrNull { it.bleMac.equals(mac, ignoreCase = true) }
+            val fake = frames.firstOrNull { it.address == known?.ip }
+            fake?.pulso() ?: WakeResult(false, "no visto en escaneo; no se pudo conectar (estado 147)", 0)
+        }
     }
 
     /** Dirección "host:puerto" en la que no hay ningún cuadro (como uno apagado o fuera de la red). */
@@ -316,8 +349,61 @@ class FakeFrame(val name: String, val width: Int = 2160, val height: Int = 3060)
     @Volatile
     var failUpload: Boolean = false
 
+    /** Subidas que el cuadro rechaza antes de aceptar la siguiente. */
+    val fallosDeSubida = AtomicInteger(0)
+
+    /** La próxima subida se guarda y se muestra, pero su respuesta no llega al móvil. */
+    @Volatile
+    var perderRespuesta: Boolean = false
+
+    /** Al llegarle la próxima subida se cae de la red sin guardarla (como si se durmiera de golpe). */
+    @Volatile
+    var caerseAlSubir: Boolean = false
+
     @Volatile
     var uploadDelayMs: Long = 0L
+
+    /** Dormido: no está en la red hasta que le llega un pulso por Bluetooth. */
+    @Volatile
+    var dormido: Boolean = false
+
+    /** Lo que tarda en entrar en la Wi-Fi después del pulso. */
+    @Volatile
+    var tardaEnDespertarMs: Long = 0L
+
+    /** El pulso llega, pero el cuadro no despierta (batería agotada, por ejemplo). */
+    @Volatile
+    var sordo: Boolean = false
+
+    /** Intentos de despertar por Bluetooth que fallan antes de que uno llegue. */
+    val fallosDeBluetooth = AtomicInteger(0)
+
+    /** Pulsos que llegan y se confirman, pero no llegan a despertar al cuadro. */
+    val pulsosSinEfecto = AtomicInteger(0)
+
+    /** Intentos de despertar recibidos, hayan llegado o no. */
+    val intentosDeBluetooth = AtomicInteger(0)
+
+    /** Pulsos que sí llegaron. */
+    val pulsos = AtomicInteger(0)
+
+    /** Señal con que el móvil lo ve por Bluetooth. */
+    @Volatile
+    var rssi: Int = -62
+
+    /** Si es mayor que cero, se duerme al pasar ese tiempo sin que nadie le hable. */
+    @Volatile
+    var inactividadMs: Long = 0L
+
+    /** Instante en que entró en la red por última vez (0: está en ella desde el principio). */
+    @Volatile
+    var enLaRedDesde: Long = 0L
+
+    @Volatile
+    private var despiertaA: Long = 0L
+
+    @Volatile
+    private var ultimaActividad: Long = SystemClock.elapsedRealtime()
 
     /** Responde, pero con algo que no es un cuadro (otro aparato en esa IP). */
     @Volatile
@@ -326,7 +412,17 @@ class FakeFrame(val name: String, val width: Int = 2160, val height: Int = 3060)
     init {
         galleries.add("default")
         server.dispatcher = object : Dispatcher() {
+            // Dormido no admite ni la conexión, igual que un cuadro que no está en la Wi-Fi.
+            override fun peek(): MockResponse {
+                val policy = if (enLaRed()) SocketPolicy.KEEP_OPEN else SocketPolicy.DISCONNECT_AT_START
+                return MockResponse().setSocketPolicy(policy)
+            }
+
             override fun dispatch(request: RecordedRequest): MockResponse {
+                // Aviso interno del servidor de pruebas al rechazar una conexión: no es una petición.
+                if (request.requestLine.isEmpty()) return MockResponse()
+                // Si se durmió con una conexión aún abierta, la corta sin contestar.
+                if (!enLaRed()) return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
                 return try {
                     handle(request)
                 } catch (e: Exception) {
@@ -335,6 +431,44 @@ class FakeFrame(val name: String, val width: Int = 2160, val height: Int = 3060)
             }
         }
         server.start(InetAddress.getByName("127.0.0.1"), 0)
+    }
+
+    /** Pone al día el sueño del cuadro y dice si ahora mismo está en la red. Hablarle cuenta como actividad. */
+    @Synchronized
+    private fun enLaRed(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (dormido && despiertaA > 0L && now >= despiertaA) {
+            dormido = false
+            despiertaA = 0L
+            enLaRedDesde = now
+            ultimaActividad = now
+        }
+        if (!dormido && inactividadMs > 0L && now - ultimaActividad > inactividadMs) dormido = true
+        if (!dormido) ultimaActividad = now
+        return !dormido
+    }
+
+    /** Sin hablarle (no cuenta como actividad): ¿está despierto ahora mismo? */
+    @Synchronized
+    fun despierto(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (dormido && despiertaA > 0L && now >= despiertaA) return true
+        if (!dormido && inactividadMs > 0L && now - ultimaActividad > inactividadMs) return false
+        return !dormido
+    }
+
+    /** Un intento de despertarlo por Bluetooth, como el pulso que manda la app. */
+    @Synchronized
+    fun pulso(): WakeResult {
+        intentosDeBluetooth.incrementAndGet()
+        if (fallosDeBluetooth.get() > 0) {
+            fallosDeBluetooth.decrementAndGet()
+            return WakeResult(false, "visto en escaneo a $rssi dBm; no se pudo conectar (estado 147)", rssi)
+        }
+        pulsos.incrementAndGet()
+        val lost = pulsosSinEfecto.getAndUpdate { if (it > 0) it - 1 else 0 } > 0
+        if (dormido && !sordo && !lost && despiertaA == 0L) despiertaA = SystemClock.elapsedRealtime() + tardaEnDespertarMs
+        return WakeResult(true, "visto en escaneo a $rssi dBm; pulso 0x01-0x00 confirmado", rssi)
     }
 
     /** Dirección "host:puerto" con la que se da de alta en la app. */
@@ -416,7 +550,14 @@ class FakeFrame(val name: String, val width: Int = 2160, val height: Int = 3060)
         if (path == "/upload" && method == "POST") {
             val bytes = filePart(request)
             if (uploadDelayMs > 0L) Thread.sleep(uploadDelayMs)
-            if (failUpload) {
+            if (caerseAlSubir) {
+                caerseAlSubir = false
+                note(request, path)
+                synchronized(this) { dormido = true }
+                return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+            }
+            val rejected = failUpload || fallosDeSubida.getAndUpdate { if (it > 0) it - 1 else 0 } > 0
+            if (rejected) {
                 note(request, path)
                 return MockResponse().setResponseCode(500).setBody("sin espacio")
             }
@@ -430,6 +571,10 @@ class FakeFrame(val name: String, val width: Int = 2160, val height: Int = 3060)
                 playType = 0
             }
             note(request, path)
+            if (perderRespuesta) {
+                perderRespuesta = false
+                return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+            }
             return jsonResponse("{\"status\":100,\"path\":\"$key\"}")
         }
         if (path == "/show" && method == "POST") {

@@ -42,6 +42,7 @@ import app.cuadrosvivos.data.Schedule
 import app.cuadrosvivos.data.Schedules
 import app.cuadrosvivos.data.Store
 import app.cuadrosvivos.engine.Look
+import app.cuadrosvivos.frame.Pusher
 import app.cuadrosvivos.ui.Demo
 import app.cuadrosvivos.ui.MainActivity
 import app.cuadrosvivos.ui.Wall
@@ -404,7 +405,8 @@ class InterfazTest {
         assertFalse(Wall.error)
         compose.onNodeWithText("Enviadas 1. $enviadasTodas").assertIsDisplayed()
         assertEquals(1, izq.uploads().size)
-        assertEquals(1, izq.shows().size)
+        assertEquals("Sube y muestra en una sola llamada", "1", izq.uploads()[0].query["show_now"])
+        assertTrue(izq.shows().isEmpty())
         assertEquals(Pair(2160, 3060), Img.medida(izq.enPantalla()))
         assertTrue("Los demás cuadros no reciben nada", peq.uploads().isEmpty() && der.uploads().isEmpty())
         esperar(5, "que desaparezca el botón de enviar") { !hay("Enviar (1)") }
@@ -412,15 +414,56 @@ class InterfazTest {
     }
 
     @Test
+    fun conElCuadroDormidoElEnvioLoDespiertaPrimero() = prueba {
+        Lab.bluetooth(peq, izq, der)
+        izq.dormido = true
+        izq.tardaEnDespertarMs = 700L
+        abrir("wall")
+        compose.onNodeWithText("Enviar (1)").performClick()
+        esperar(90, "que termine el envío") { terminado("Enviadas") }
+
+        assertEquals("Enviadas 1. $enviadasTodas", Wall.status)
+        assertEquals("Un pulso por Bluetooth", 1, izq.pulsos.get())
+        assertEquals(1, izq.uploads().size)
+        assertEquals(Pair(2160, 3060), Img.medida(izq.enPantalla()))
+        assertTrue(Lab.registro().contains("Marco grande Izq: despertar por Bluetooth OK"))
+    }
+
+    @Test
+    fun siElCuadroNoDespiertaLaPantallaDiceElMotivo() = prueba {
+        Lab.bluetooth(peq, izq, der)
+        izq.dormido = true
+        izq.fallosDeBluetooth.set(99)
+        izq.rssi = -90
+        abrir("wall")
+        compose.onNodeWithText("Enviar (1)").performClick()
+        esperar(90, "que termine el envío") { terminado("Enviadas 0") }
+
+        val expected = "Enviadas 0; 1 no respondieron. Marco grande Izq: no se le pudo despertar por Bluetooth " +
+            "(señal muy débil, -90 dBm: acerca el móvil al cuadro). Mira ⚙ → Log para el detalle."
+        assertEquals(expected, Wall.status)
+        assertTrue(Wall.error)
+        compose.onNodeWithText(expected).assertIsDisplayed()
+        assertTrue("Al cuadro no se le sube nada", izq.uploads().isEmpty())
+        assertTrue("La propuesta sigue ahí para volver a intentarlo", Wall.pending.containsKey("demo-l"))
+        compose.onNodeWithText("Enviar (1)").assertIsDisplayed().assertIsEnabled()
+    }
+
+    @Test
     fun unEnvioEnCursoSePuedeCancelar() = prueba {
-        izq.uploadDelayMs = 4000L
+        // El cuadro está dormido y no llega a despertar: el envío se queda insistiendo un buen rato.
+        Lab.bluetooth(peq, izq, der)
+        izq.dormido = true
+        izq.sordo = true
+        Pusher.timing = Pusher.Timing(pollMs = 100L, afterPulseMs = 15_000L, afterFailMs = 300L, wakeBudgetMs = 45_000L)
         abrir("wall")
         compose.onNodeWithText("Enviar (1)").performClick()
         esperar(20, "el botón de cancelar") { hay("Cancelar") }
+        esperar(20, "que esté despertando al cuadro") { izq.pulsos.get() >= 1 }
         compose.onNodeWithText("Cancelar").performClick()
-        esperar(60, "que la tarea quede cancelada") { Wall.status == "Cancelado." && !Wall.busy }
+        esperar(30, "que la tarea quede cancelada") { Wall.status == "Cancelado." && !Wall.busy }
 
-        assertTrue("El cuadro no llega a cambiar de imagen", izq.shows().isEmpty())
+        assertTrue("Al cuadro no se le envía nada", izq.uploads().isEmpty())
         assertEquals("", izq.shown)
         assertTrue("La propuesta sigue ahí para volver a intentarlo", Wall.pending.containsKey("demo-l"))
         compose.onNodeWithText("Enviar (1)").assertIsDisplayed().assertIsEnabled()

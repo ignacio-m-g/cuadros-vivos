@@ -10,6 +10,7 @@ import app.cuadrosvivos.data.Store
 import app.cuadrosvivos.engine.Look
 import app.cuadrosvivos.engine.Looks
 import app.cuadrosvivos.engine.Renderer
+import app.cuadrosvivos.frame.Delivery
 import app.cuadrosvivos.frame.Pusher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -381,64 +382,63 @@ object Assistant {
             if (jpeg != null) ready.add(Triple(frame, p, jpeg))
         }
 
-        // Después, despertar y subir a todos los cuadros en paralelo.
+        // Después, a los cuadros: se despiertan todos y, cuando están listos, la imagen sale hacia
+        // todos a la vez para que repinten juntos (lo hace Pusher.sendAll).
         val active = Collections.synchronizedSet(HashSet<String>())
         for (t in ready) active.add(t.first.id)
         onFrames(HashSet(active))
         progress(
             if (ready.size > 1) {
-                "Enviando a ${ready.size} cuadros a la vez… (si están dormidos, despertarlos puede tardar un minuto)"
+                "Despertando ${ready.size} cuadros… (si están dormidos puede tardar un minuto)"
             } else {
-                "Enviando a ${ready.firstOrNull()?.first?.name ?: "el cuadro"}… (si está dormido, puede tardar un minuto)"
+                "Enviando a ${ready.firstOrNull()?.first?.name ?: "el cuadro"}… (si está dormido puede tardar un minuto)"
             },
         )
-        // Fase 1: todos los cuadros despiertan y reciben su imagen, sin mostrarla todavía.
-        val staged = coroutineScope {
-            ready.map { t -> async { Pair(t, Pusher.stage(ctx, t.first, t.third)) } }.awaitAll()
-        }
-        // Fase 2: la orden de mostrar sale para todos a la vez, así repintan sincronizados.
-        if (staged.count { it.second != null } > 1) progress("Mostrando en todos los cuadros a la vez…")
-        val results = coroutineScope {
-            staged.map { entry ->
-                async {
-                    val t = entry.first
-                    val name = entry.second
-                    val ok = name != null && Pusher.reveal(ctx, t.first, name, t.third)
-                    active.remove(t.first.id)
-                    onFrames(HashSet(active))
-                    if (ok) {
-                        // Lo enviado también queda en la biblioteca (salvo escenas, historial y lo leído de los cuadros).
-                        val path = t.second.file.path
-                        val own = path.contains("/scenes/") || path.contains("/history/") || t.second.file.name.startsWith("dev_")
-                        if (!own) Gallery.addCopy(ctx, t.second.file, t.second.item.label)
-                    }
-                    Pair(t.first.id, ok)
-                }
-            }.awaitAll()
+        val outcomes = Pusher.sendAll(ctx, ready.map { Delivery(it.first, it.third) }, progress) { frameId, _ ->
+            active.remove(frameId)
+            onFrames(HashSet(active))
         }
         onFrames(emptySet())
-        val sent = results.filter { it.second }.map { it.first }
+        val sent = ArrayList<String>()
+        val reasons = ArrayList<String>()
+        for (t in ready) {
+            val outcome = outcomes[t.first.id]
+            if (outcome != null && outcome.ok) {
+                sent.add(t.first.id)
+                // Lo enviado también queda en la biblioteca (salvo escenas, historial y lo leído de los cuadros).
+                val path = t.second.file.path
+                val own = path.contains("/scenes/") || path.contains("/history/") || t.second.file.name.startsWith("dev_")
+                if (!own) Gallery.addCopy(ctx, t.second.file, t.second.item.label)
+            } else if (outcome != null && outcome.why.isNotBlank()) {
+                reasons.add("${t.first.name}: ${outcome.why}")
+            }
+        }
         val failed = list.size - sent.size
         val message = if (failed == 0) {
             "Enviadas ${sent.size}. El cuadro tarda en torno a medio minuto en repintar."
         } else {
-            "Enviadas ${sent.size}; $failed no respondieron. Mira ⚙ → Log para el detalle."
+            val detail = if (reasons.isEmpty()) "" else reasons.joinToString(". ") + ". "
+            "Enviadas ${sent.size}; $failed no respondieron. ${detail}Mira ⚙ → Log para el detalle."
         }
         return Pair(message, sent)
     }
+
+    /** Lo leído de los cuadros: las imágenes y los nombres de los cuadros que no respondieron. */
+    class FrameImages(val items: List<TrayItem>, val missing: List<String>)
 
     /**
      * Trae las imágenes que ya están guardadas en los cuadros (las puestas con la app de
      * BLOOMIN8) para poder reutilizarlas en cualquiera. Despierta los cuadros si hace falta.
      */
-    suspend fun loadFromFrames(ctx: Context, progress: (String) -> Unit): List<TrayItem> = withContext(Dispatchers.IO) {
+    suspend fun loadFromFrames(ctx: Context, progress: (String) -> Unit): FrameImages = withContext(Dispatchers.IO) {
         val cfg = Store.load(ctx)
         progress("Despertando los cuadros y leyendo sus imágenes… (puede tardar un par de minutos)")
         val perFrame = coroutineScope {
             cfg.frames.map { frame ->
                 async {
                     val out = ArrayList<TrayItem>()
-                    val entries = Pusher.listImages(ctx, frame)
+                    val listed = Pusher.listImages(ctx, frame)
+                    val entries = (listed ?: emptyList())
                         .filter { !it.first.substringAfterLast('/').startsWith("cv_") }
                         .sortedByDescending { it.second }
                         .take(24)
@@ -456,11 +456,11 @@ object Assistant {
                         val name = entry.first.substringAfterLast('/')
                         out.add(TrayItem(id = file.path, thumb = file, full = file, candidate = null, label = "${frame.name} · $name"))
                     }
-                    out
+                    Pair(out, if (listed == null) frame.name else null)
                 }
             }.awaitAll()
         }
-        perFrame.flatten()
+        FrameImages(perFrame.flatMap { it.first }, perFrame.mapNotNull { it.second })
     }
 
     /** Copia a la biblioteca las fotos elegidas en el selector del sistema (incluye Google Fotos). */

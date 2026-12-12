@@ -44,7 +44,7 @@ cuadros ni claves: usan cuadros BLOOMIN8 simulados (la misma API HTTP local) y s
 - `LogicaTest`: encuadre, reparto entre dos cuadros, orden de resultados, intérprete local, configuración.
 - `AlmacenTest`: configuración, registro, biblioteca, escenas, programación e historial.
 - `ImagenTest`: composición a la resolución del cuadro, recorte, ajuste de color y orientación de las fotos.
-- `CuadroTest`: API del cuadro, envío en dos fases y rotación.
+- `CuadroTest`: API del cuadro, despertar (con sus reintentos), envío con reintento de subida y rotación.
 - `FlujoTest`: de la petición a los cuadros (interpretar, buscar, revisar, generar, asignar, enviar, escenas, programación…).
 - `InterfazTest`: la app manejada en pantalla (tocar, escribir, deslizar y arrastrar).
 
@@ -52,14 +52,32 @@ Cada compilación las ejecuta en el emulador (`scripts/tests.sh`) y publica el r
 `screens`, en `tests/resumen.txt`, junto a las capturas. En local, con un emulador abierto:
 `./gradlew connectedDebugAndroidTest`.
 
-Solo se puede comprobar con los cuadros delante: el despertar por Bluetooth, la detección en la red
+Los cuadros simulados también duermen: no contestan por la red hasta que les llega el pulso (un
+Bluetooth simulado) y tardan en entrar en la Wi-Fi, y se les puede hacer fallar la conexión
+Bluetooth, rechazar una subida, perder la respuesta o caerse a mitad.
+
+Solo se puede comprobar con los cuadros delante: el Bluetooth de verdad, la detección en la red
 de casa, que el repintado sea simultáneo, la rotación que hace el propio cuadro y las escenas
 programadas en segundo plano.
 
+## Cómo se envía a los cuadros
+
+1. Se despierta cada cuadro con un pulso Bluetooth (0x01 y 0x00 en la característica f001) y se
+   espera a que conteste por la Wi-Fi. Si el pulso falla o el cuadro no aparece, se repite durante
+   minuto y medio como mucho.
+2. Los cuadros que ya están listos esperan a los demás (45 s como mucho) y entonces la imagen sale
+   hacia todos a la vez, para que repinten juntos.
+3. La imagen se sube siempre con `POST /upload?show_now=1` (subir y mostrar en una sola llamada),
+   que es lo comprobado con los cuadros reales. Subir sin mostrar y ordenar `/show` después falló
+   la primera vez que se usó con los cuadros de 28,5" (firmware 0.3.1), sin causa determinada, y
+   ya no se usa para enviar.
+4. Si una subida falla se le pregunta al cuadro: si ya muestra la imagen no se repite; si se ha
+   dormido se le vuelve a despertar. El motivo y los tiempos quedan en ⚙ → Log.
+
 ## Pendiente de validar con los cuadros reales
 
-- Despertar BLE (característica f001) y nombre con el que se anuncian por Bluetooth.
-- Que `/upload` acepte un JPEG de 2160x3060 tal cual.
+- La rotación de fotos dentro del cuadro: sube sin mostrar (`show_now=0`) y después ordena
+  `/show` con `play_type` 1, el mismo camino que falló al enviar.
 - Nombres de modelo de Gemini (editables en Ajustes).
 
 ## Para publicar en Google Play

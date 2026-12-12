@@ -87,6 +87,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -122,6 +123,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -386,6 +388,14 @@ fun WallScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     val haptic = LocalHapticFeedback.current
+    // Mientras hay una tarea en curso la pantalla no se apaga: con ella apagada Android frena el
+    // Bluetooth y las esperas, y despertar un cuadro puede alargarse minutos.
+    val rootView = LocalView.current
+    val working = Wall.busy
+    DisposableEffect(working) {
+        rootView.keepScreenOn = working
+        onDispose { rootView.keepScreenOn = false }
+    }
     // Con el teclado abierto para buscar en la biblioteca no queda sitio para los resultados:
     // mientras se escribe, la pared se recoge y la bandeja ocupa su lugar.
     val density = LocalDensity.current
@@ -880,8 +890,12 @@ fun WallScreen(
                                 TextButton(enabled = !Wall.busy, onClick = {
                                     launchTask {
                                         val loaded = Assistant.loadFromFrames(ctx) { Wall.status = it }
-                                        Wall.deviceItems = loaded
-                                        Wall.status = "${loaded.size} imágenes leídas de los cuadros."
+                                        Wall.deviceItems = loaded.items
+                                        Wall.status = if (loaded.missing.isEmpty()) {
+                                            "${loaded.items.size} imágenes leídas de los cuadros."
+                                        } else {
+                                            "${loaded.items.size} imágenes leídas. No respondieron: ${loaded.missing.joinToString(", ")}. Mira ⚙ → Log para el detalle."
+                                        }
                                         reload()
                                     }
                                 }) { Text(if (Wall.deviceItems.isEmpty()) "Cargar" else "Recargar") }
@@ -1023,7 +1037,7 @@ fun WallScreen(
             },
             onProbe = {
                 launchTask {
-                    Wall.status = "Despertando y comprobando ${sheetFrame.name}… (hasta un minuto)"
+                    Wall.status = "Despertando y comprobando ${sheetFrame.name}… (si duerme, hasta minuto y medio)"
                     Wall.status = Pusher.probe(ctx, sheetFrame)
                     reload()
                 }

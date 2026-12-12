@@ -351,19 +351,32 @@ class FlujoTest {
 
     // ------------------------------------------------------------ Enviar
 
-    @Test
-    fun elEnvioLlegaATodosLosCuadrosALaVez(): Unit = runBlocking {
-        // Un cuadro tarda más en recibir su imagen: los demás deben esperarle para repintar juntos.
-        der.uploadDelayMs = 900L
-        val list = listOf(
+    /** Vuelve a dar de alta los tres cuadros simulados, ahora con Bluetooth, y los deja dormidos. */
+    private fun dormirTodos() {
+        cuadros = listOf(
+            Frame("izq", izq.name, izq.address, "DA:13:09:00:00:02", 2160, 3060),
+            Frame("der", der.name, der.address, "DF:E0:79:00:00:03", 2160, 3060),
+            Frame("peq", peq.name, peq.address, "F4:90:F2:00:00:01", 1200, 1600),
+        )
+        Lab.configurar(cuadros)
+        Lab.bluetooth(izq, der, peq)
+        for (f in listOf(izq, der, peq)) f.dormido = true
+    }
+
+    private fun tresColores(): List<Pair<Frame, Pending>> {
+        return listOf(
             pendiente(0, liso("rojo.jpg", Img.ROJO), "Rojo"),
             pendiente(1, liso("azul.jpg", Img.AZUL), "Azul"),
             pendiente(2, liso("verde.jpg", Img.VERDE), "Verde"),
         )
+    }
+
+    @Test
+    fun elEnvioLlegaATodosLosCuadros(): Unit = runBlocking {
         val seen = CopyOnWriteArrayList<Set<String>>()
         val said = CopyOnWriteArrayList<String>()
 
-        val result = Assistant.send(ctx, list, { seen.add(it) }) { said.add(it) }
+        val result = Assistant.send(ctx, tresColores(), { seen.add(it) }) { said.add(it) }
 
         assertEquals("Enviadas 3. $enviadasTodas", result.first)
         assertEquals(setOf("izq", "der", "peq"), result.second.toSet())
@@ -376,22 +389,16 @@ class FlujoTest {
         Img.exigir("Cuadro derecho", Img.AZUL, centro(der))
         Img.exigir("Cuadro pequeño", Img.VERDE, centro(peq))
 
-        // Una subida sin mostrar y una orden de mostrar por cuadro...
-        val all = listOf(izq, der, peq)
-        for (f in all) {
+        // Una sola subida por cuadro, la de "subir y mostrar"; sin órdenes de mostrar aparte.
+        for (f in listOf(izq, der, peq)) {
             assertEquals("${f.name}: subidas", 1, f.uploads().size)
-            assertEquals("${f.name}: órdenes de mostrar", 1, f.shows().size)
-            assertEquals("0", f.uploads()[0].query["show_now"])
+            assertEquals("1", f.uploads()[0].query["show_now"])
+            assertTrue("${f.name}: no se usa la orden de mostrar", f.shows().isEmpty())
         }
-        // ...y ninguna orden de mostrar sale antes de que todos tengan ya su imagen.
-        val lastUpload = all.maxOf { it.uploads()[0].seq }
-        val firstShow = all.minOf { it.shows()[0].seq }
-        assertTrue("Los cuadros deben repintar sincronizados", lastUpload < firstShow)
 
         assertEquals(setOf("izq", "der", "peq"), seen.first())
         assertTrue(seen.last().isEmpty())
-        assertTrue(said.any { it.contains("Enviando a 3 cuadros a la vez") })
-        assertTrue(said.any { it.contains("Mostrando en todos los cuadros a la vez") })
+        assertTrue(said.any { it.contains("Despertando 3 cuadros") })
 
         // Lo enviado queda en la biblioteca, en la miniatura y en el historial de cada cuadro.
         assertEquals(setOf("Rojo", "Azul", "Verde"), Gallery.list(ctx).map { it.label }.toSet())
@@ -401,6 +408,104 @@ class FlujoTest {
         }
         assertTrue(Store.load(ctx).frames.all { it.lastFile.startsWith("cv_") })
         Img.exigir("Miniatura del izquierdo", Img.ROJO, Img.color(Pusher.thumbFile(ctx, "izq").readBytes(), 0.5f, 0.5f))
+    }
+
+    @Test
+    fun losCuadrosDormidosSeDespiertanYRepintanALaVez(): Unit = runBlocking {
+        // Cada uno tarda lo suyo en entrar en la Wi-Fi tras el pulso, como pasa en casa.
+        dormirTodos()
+        izq.tardaEnDespertarMs = 200L
+        der.tardaEnDespertarMs = 1600L
+        peq.tardaEnDespertarMs = 900L
+        val said = CopyOnWriteArrayList<String>()
+
+        val result = Assistant.send(ctx, tresColores()) { said.add(it) }
+
+        assertEquals("Enviadas 3. $enviadasTodas", result.first)
+        val all = listOf(izq, der, peq)
+        for (f in all) {
+            assertEquals("${f.name}: un pulso", 1, f.pulsos.get())
+            assertEquals("${f.name}: una subida", 1, f.uploads().size)
+        }
+        Img.exigir("Cuadro izquierdo", Img.ROJO, centro(izq))
+        Img.exigir("Cuadro derecho", Img.AZUL, centro(der))
+        Img.exigir("Cuadro pequeño", Img.VERDE, centro(peq))
+
+        // Ninguna imagen sale hasta que el más lento está despierto: así empiezan a repintar juntos...
+        val lastAwake = all.maxOf { it.enLaRedDesde }
+        val arrivals = all.map { it.uploads()[0].at }
+        assertTrue(
+            "La primera imagen salió ${lastAwake - arrivals.min()} ms antes de que despertara el último cuadro",
+            arrivals.min() >= lastAwake,
+        )
+        // ...y las tres llegan prácticamente a la vez, aunque despertaran con más de un segundo de diferencia.
+        assertTrue("Diferencia entre llegadas: ${arrivals.max() - arrivals.min()} ms", arrivals.max() - arrivals.min() < 700L)
+        assertTrue(all.maxOf { it.enLaRedDesde } - all.minOf { it.enLaRedDesde } > 1000L)
+        assertTrue(said.any { it.contains("está listo; esperando a los demás") })
+    }
+
+    @Test
+    fun mientrasEsperaALosDemasElCuadroNoSeDuerme(): Unit = runBlocking {
+        // El izquierdo se dormiría a los 1,2 s sin que nadie le hable; el derecho tarda 2,5 s en despertar.
+        dormirTodos()
+        izq.tardaEnDespertarMs = 100L
+        izq.inactividadMs = 1200L
+        der.tardaEnDespertarMs = 2500L
+
+        val result = Assistant.send(ctx, tresColores().take(2)) { }
+
+        assertEquals("Enviadas 2. $enviadasTodas", result.first)
+        assertEquals("No hizo falta volver a despertarlo", 1, izq.pulsos.get())
+        assertEquals(1, izq.uploads().size)
+        assertTrue("Se le fue hablando mientras esperaba", izq.count("/deviceInfo") >= 4)
+        Img.exigir("Cuadro izquierdo", Img.ROJO, centro(izq))
+        Img.exigir("Cuadro derecho", Img.AZUL, centro(der))
+    }
+
+    @Test
+    fun unCuadroQueNoDespiertaNoRetieneALosDemasMasDeLaCuenta(): Unit = runBlocking {
+        dormirTodos()
+        izq.tardaEnDespertarMs = 150L
+        peq.tardaEnDespertarMs = 300L
+        // El derecho recibe el pulso pero no llega a despertar.
+        der.sordo = true
+        val started = System.currentTimeMillis()
+
+        val result = Assistant.send(ctx, tresColores()) { }
+
+        assertEquals(
+            "Enviadas 2; 1 no respondieron. Marco grande Der: recibió el pulso Bluetooth pero no apareció en la Wi-Fi. " +
+                "Mira ⚙ → Log para el detalle.",
+            result.first,
+        )
+        assertEquals(setOf("izq", "peq"), result.second.toSet())
+        Img.exigir("Cuadro izquierdo", Img.ROJO, centro(izq))
+        Img.exigir("Cuadro pequeño", Img.VERDE, centro(peq))
+        assertTrue(der.uploads().isEmpty())
+
+        // Los dos que sí despertaron salen juntos al agotarse la espera, sin aguardar a que el otro se dé por perdido.
+        val arrivals = listOf(izq.uploads()[0].at, peq.uploads()[0].at)
+        assertTrue("Diferencia entre llegadas: ${arrivals.max() - arrivals.min()} ms", arrivals.max() - arrivals.min() < 700L)
+        val waited = arrivals.min() - izq.enLaRedDesde
+        assertTrue("El izquierdo esperó $waited ms", waited in 3000L..5500L)
+        assertTrue("Tardó ${System.currentTimeMillis() - started} ms en total", System.currentTimeMillis() - started < 30_000L)
+        assertTrue(Lab.registro().contains("Marco grande Der: no responde"))
+    }
+
+    @Test
+    fun siElBluetoothNoLlegaSeDiceQueHayQueAcercarse(): Unit = runBlocking {
+        dormirTodos()
+        izq.fallosDeBluetooth.set(99)
+        izq.rssi = -93
+
+        val result = Assistant.send(ctx, tresColores().take(1)) { }
+
+        assertEquals(
+            "Enviadas 0; 1 no respondieron. Marco grande Izq: no se le pudo despertar por Bluetooth " +
+                "(señal muy débil, -93 dBm: acerca el móvil al cuadro). Mira ⚙ → Log para el detalle.",
+            result.first,
+        )
+        assertTrue(izq.uploads().isEmpty())
     }
 
     @Test
@@ -807,7 +912,9 @@ class FlujoTest {
         izq.guardar("default", "rota.jpg", ByteArray(3000) { 9 }, 100L)
         peq.guardar("default", "retrato.jpg", Img.liso(1200, 1600, Img.MAGENTA), 50L)
 
-        val items = Assistant.loadFromFrames(ctx) { }
+        val loaded = Assistant.loadFromFrames(ctx) { }
+        val items = loaded.items
+        assertTrue("Todos los cuadros respondieron", loaded.missing.isEmpty())
 
         assertEquals(
             listOf("Marco grande Izq · playa.jpg", "Marco grande Izq · monte.jpg", "Cuadro pequeño 1 · retrato.jpg"),
@@ -826,8 +933,27 @@ class FlujoTest {
 
         // La segunda vez no se vuelven a descargar.
         val downloads = izq.count("/gallerys/default/playa.jpg")
-        assertEquals(3, Assistant.loadFromFrames(ctx) { }.size)
+        assertEquals(3, Assistant.loadFromFrames(ctx) { }.items.size)
         assertEquals(downloads, izq.count("/gallerys/default/playa.jpg"))
+    }
+
+    @Test
+    fun alLeerLosCuadrosSeAvisaDeLosQueNoResponden(): Unit = runBlocking {
+        dormirTodos()
+        izq.tardaEnDespertarMs = 200L
+        izq.guardar("default", "playa.jpg", Img.liso(1200, 1600, Img.CIAN), 300L)
+        der.fallosDeBluetooth.set(99)
+        peq.sordo = true
+        val started = System.currentTimeMillis()
+
+        val loaded = Assistant.loadFromFrames(ctx) { }
+
+        assertEquals(listOf("Marco grande Izq · playa.jpg"), loaded.items.map { it.label })
+        assertEquals(setOf("Marco grande Der", "Cuadro pequeño 1"), loaded.missing.toSet())
+        assertTrue("Tardó ${System.currentTimeMillis() - started} ms", System.currentTimeMillis() - started < 30_000L)
+        val log = Lab.registro()
+        assertTrue(log.contains("Marco grande Der: no responde; no se pueden leer sus imágenes"))
+        assertTrue(log.contains("Cuadro pequeño 1: no responde; no se pueden leer sus imágenes"))
     }
 
     // ------------------------------------------------------------ Mejorar con IA e importar

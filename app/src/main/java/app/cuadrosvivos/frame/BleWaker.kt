@@ -18,8 +18,11 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -44,6 +47,14 @@ object BleWaker {
     /** Explicación del último intento, para el registro. */
     @Volatile
     var lastDetail: String = ""
+
+    /** Señal (dBm) con que se vio al cuadro en el último intento de despertar; 0 si no se le vio. */
+    @Volatile
+    var lastRssi: Int = 0
+
+    /** El último intento falló por algo que no se arregla repitiéndolo (Bluetooth apagado, sin permiso…). */
+    @Volatile
+    var lastFatal: Boolean = false
 
     private fun granted(ctx: Context, permission: String): Boolean {
         return ContextCompat.checkSelfPermission(ctx, permission) == PackageManager.PERMISSION_GRANTED
@@ -124,17 +135,26 @@ object BleWaker {
         return list.sortedWith(compareByDescending<BleDevice> { it.isFrame }.thenByDescending { it.rssi })
     }
 
+    /** Lo que se supo del cuadro al verlo anunciarse: el dispositivo, su señal y si admite conexión. */
+    private class Sighting(val device: BluetoothDevice, val rssi: Int, val connectable: Boolean)
+
     /**
      * Localiza el dispositivo por escaneo antes de conectar. Android necesita haberlo visto
      * anunciarse para conocer su tipo de dirección; conectar "a ciegas" por MAC suele fallar.
      */
-    private suspend fun find(ctx: Context, address: String, millis: Long): BluetoothDevice? {
+    private suspend fun find(ctx: Context, address: String, millis: Long): Sighting? {
         if (!canScan(ctx)) return null
         val scanner = adapter(ctx)?.bluetoothLeScanner ?: return null
-        var hit: BluetoothDevice? = null
+        var hit: Sighting? = null
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                if (result.device.address.equals(address, ignoreCase = true)) hit = result.device
+                if (result.device.address.equals(address, ignoreCase = true)) {
+                    // Se queda con la lectura de mejor señal de las que lleguen.
+                    val best = hit
+                    if (best == null || result.rssi > best.rssi) {
+                        hit = Sighting(result.device, result.rssi, result.isConnectable)
+                    }
+                }
             }
         }
         try {
@@ -181,9 +201,15 @@ object BleWaker {
         }
     }
 
-    private suspend fun connectAndWrite(ctx: Context, device: BluetoothDevice): Boolean {
+    /**
+     * Conecta, manda el pulso y suelta la conexión. "background": conexión en segundo plano de
+     * Android (autoConnect), más lenta pero mucho más tolerante cuando la señal es débil.
+     */
+    private suspend fun connectAndWrite(ctx: Context, device: BluetoothDevice, background: Boolean, timeoutMs: Long): Boolean {
         var gattRef: BluetoothGatt? = null
-        val result = withTimeoutOrNull(25_000L) {
+        val linked = AtomicBoolean(false)
+        val released = CompletableDeferred<Unit>()
+        val result = withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine<Boolean> { cont ->
                 val done = AtomicBoolean(false)
                 val writeStarted = AtomicBoolean(false)
@@ -198,11 +224,16 @@ object BleWaker {
                 val callback = object : BluetoothGattCallback() {
                     override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                         if (newState == BluetoothProfile.STATE_CONNECTED) {
+                            linked.set(true)
                             gatt.discoverServices()
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                            val was = linked.getAndSet(false)
+                            released.complete(Unit)
                             // Si ya se había lanzado la escritura, el cuadro corta al despertar: se da por bueno.
                             if (writeStarted.get()) {
                                 finish(true, "escritura enviada; el cuadro cerró la conexión")
+                            } else if (was) {
+                                finish(false, "conectó pero se cortó antes del pulso (estado $status)")
                             } else {
                                 finish(false, "no se pudo conectar (estado $status)")
                             }
@@ -242,48 +273,90 @@ object BleWaker {
                 }
 
                 try {
-                    gattRef = device.connectGatt(ctx, false, callback, BluetoothDevice.TRANSPORT_LE)
+                    gattRef = device.connectGatt(ctx, background, callback, BluetoothDevice.TRANSPORT_LE)
                 } catch (e: Exception) {
                     finish(false, "error al conectar: ${e.message}")
                 }
             }
         }
-        try {
-            gattRef?.disconnect()
-            gattRef?.close()
-        } catch (e: Exception) {
-            // nada
+        if (result == null) {
+            lastDetail = if (background) {
+                "tampoco conectó en segundo plano en ${timeoutMs / 1000} s"
+            } else {
+                "sin respuesta en ${timeoutMs / 1000} s"
+            }
         }
-        if (result == null) lastDetail = "sin respuesta en 25 s"
+        val gatt = gattRef
+        if (gatt != null) {
+            // Con el pulso recién escrito se le da un instante para que salga por el aire antes de
+            // colgar. Y se espera a que el enlace se cierre de verdad antes de liberarlo: si no,
+            // puede quedarse a medio cerrar y estorbar al siguiente intento.
+            withContext(NonCancellable) {
+                try {
+                    if (result == true) delay(200L)
+                    gatt.disconnect()
+                    if (linked.get()) withTimeoutOrNull(1500L) { released.await() }
+                } catch (e: Exception) {
+                    // nada
+                }
+                try {
+                    gatt.close()
+                } catch (e: Exception) {
+                    // nada
+                }
+            }
+        }
         return result == true
     }
 
-    suspend fun wake(ctx: Context, mac: String): Boolean {
+    /**
+     * Un intento completo de despertar: localizar el cuadro, conectar y mandarle el pulso.
+     * "thorough" (a partir del segundo intento del envío) añade un último recurso más lento.
+     * El detalle de lo ocurrido queda en lastDetail.
+     */
+    suspend fun wake(ctx: Context, mac: String, thorough: Boolean = false): Boolean {
+        lastRssi = 0
+        lastFatal = true
         if (!canConnect(ctx)) {
-            lastDetail = "sin permiso de conexión Bluetooth"
+            lastDetail = "la app no tiene permiso de Bluetooth"
             return false
         }
         val address = mac.trim().uppercase()
         val bt = adapter(ctx)
         if (bt == null || !bt.isEnabled) {
-            lastDetail = "Bluetooth apagado"
+            lastDetail = "el Bluetooth del móvil está apagado"
             return false
         }
         if (!BluetoothAdapter.checkBluetoothAddress(address)) {
             lastDetail = "MAC no válida"
             return false
         }
-        val seen = find(ctx, address, 20_000L)
-        val device = seen ?: bt.getRemoteDevice(address)
-        val prefix = if (seen != null) "visto en escaneo" else "no visto en escaneo"
+        lastFatal = false
+        val seen = find(ctx, address, if (thorough) 12_000L else 10_000L)
+        lastRssi = seen?.rssi ?: 0
+        val device = seen?.device ?: bt.getRemoteDevice(address)
+        val where = when {
+            seen == null -> "no visto en escaneo"
+            seen.connectable -> "visto en escaneo a ${seen.rssi} dBm"
+            else -> "visto en escaneo a ${seen.rssi} dBm, anunciándose como no conectable"
+        }
 
         var ok = false
-        for (attempt in 1..3) {
-            ok = connectAndWrite(ctx, device)
-            if (ok) break
-            delay(1000L)
+        var tries = 0
+        // Sin haberlo visto anunciarse (o si dice no admitir conexiones), insistir sirve de poco: un solo intento.
+        val direct = if (seen != null && seen.connectable) 2 else 1
+        while (!ok && tries < direct) {
+            if (tries > 0) delay(1500L)
+            tries++
+            ok = connectAndWrite(ctx, device, false, 10_000L)
         }
-        lastDetail = "$prefix; $lastDetail"
+        if (!ok && thorough && seen != null) {
+            delay(1000L)
+            tries++
+            ok = connectAndWrite(ctx, device, true, 12_000L)
+        }
+        val count = if (tries > 1) " · $tries intentos de conexión" else ""
+        lastDetail = "$where; $lastDetail$count"
         return ok
     }
 }
