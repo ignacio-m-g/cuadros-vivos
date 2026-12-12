@@ -683,7 +683,8 @@ fun WallScreen(
                     SetupCard(config, onSettings)
                 }
 
-                if (Wall.pending.isNotEmpty()) {
+                // Mientras se busca en la biblioteca con el teclado abierto, todo el sitio es para los resultados.
+                if (Wall.pending.isNotEmpty() && !searching) {
                     Row(
                         Modifier.padding(horizontal = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -695,7 +696,7 @@ fun WallScreen(
                     }
                 }
                 if (Wall.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-                if (Wall.status.isNotBlank() || Wall.busy) {
+                if ((Wall.status.isNotBlank() && !searching) || Wall.busy) {
                     Row(
                         Modifier.padding(start = 16.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
