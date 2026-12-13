@@ -168,6 +168,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -229,15 +230,20 @@ class MainActivity : ComponentActivity() {
                     Store.log(ctx, "No se pudo recibir una imagen compartida: ${e.message}")
                 }
             }
-            Wall.error = added == 0
-            Wall.status = if (added == 0) {
-                "No se pudo recibir la imagen compartida."
-            } else {
-                "$added imagen(es) añadidas a la biblioteca. Elige en qué cuadro ponerla."
+            // Lo que ve la pantalla se cambia en el hilo principal. Escrito desde este otro hilo
+            // justo mientras la pantalla se compone por primera vez (la app arranca al compartir),
+            // el aviso del cambio puede perderse y la ficha de la imagen no llegar a abrirse.
+            withContext(Dispatchers.Main) {
+                Wall.error = added == 0
+                Wall.status = if (added == 0) {
+                    "No se pudo recibir la imagen compartida."
+                } else {
+                    "$added imagen(es) añadidas a la biblioteca. Elige en qué cuadro ponerla."
+                }
+                Wall.segment = 1
+                Wall.tick = Wall.tick + 1
+                Wall.incoming = first
             }
-            Wall.segment = 1
-            Wall.tick = Wall.tick + 1
-            Wall.incoming = first
         }
     }
 
@@ -378,14 +384,12 @@ fun WallScreen(
     var scheduleScene by remember { mutableStateOf<Scene?>(null) }
     var prep by remember { mutableStateOf<PrepTarget?>(null) }
 
-    // Imágenes llegadas desde otra app: refrescar la biblioteca y abrir la ficha de la primera.
-    val incoming = Wall.incoming
-    LaunchedEffect(Wall.tick, incoming) {
-        gallery = Gallery.list(ctx)
-        if (incoming != null) {
-            openItem = incoming
-            Wall.incoming = null
-        }
+    // Imágenes llegadas desde otra app: se refresca la biblioteca. La ficha de la primera queda
+    // abierta mientras Wall.incoming siga puesta, también si Android recrea la pantalla entonces.
+    LaunchedEffect(Wall.tick) { gallery = Gallery.list(ctx) }
+    val closeItem: () -> Unit = {
+        openItem = null
+        Wall.incoming = null
     }
 
     LaunchedEffect(Unit) {
@@ -1013,7 +1017,7 @@ fun WallScreen(
 
     // ---- Diálogos
 
-    val opened = openItem
+    val opened = openItem ?: Wall.incoming
     if (opened != null) {
         val openedFile = opened.full
         val pair = Assistant.splitPair(config, emptyList())
@@ -1022,7 +1026,7 @@ fun WallScreen(
             frames = config.ordered(),
             prepared = openedFile != null && Ink.marked(openedFile),
             onPrepare = {
-                openItem = null
+                closeItem()
                 // De partida, el primer cuadro del díptico (o tríptico) que aún no tenga nada pendiente:
                 // así, al preparar la segunda obra, ya sale elegido el cuadro que falta.
                 val together = config.groups.firstOrNull { it.joint }?.let { config.framesOf(it) } ?: emptyList()
@@ -1045,7 +1049,7 @@ fun WallScreen(
             },
             splitLabel = if (pair != null) "${pair.first.name.ifBlank { "cuadro" }} y ${pair.second.name.ifBlank { "cuadro" }}" else null,
             onSplit = { withGap ->
-                openItem = null
+                closeItem()
                 if (pair != null) {
                     launchTask {
                         Wall.status = "Preparando la imagen para repartirla…"
@@ -1066,15 +1070,15 @@ fun WallScreen(
             },
             canDelete = openedFile != null && Gallery.contains(ctx, openedFile),
             onAssign = { frame ->
-                openItem = null
+                closeItem()
                 assign(opened, frame)
             },
             onDelete = {
                 if (openedFile != null) Gallery.delete(ctx, openedFile)
                 gallery = Gallery.list(ctx)
-                openItem = null
+                closeItem()
             },
-            onClose = { openItem = null },
+            onClose = closeItem,
         )
     }
 
