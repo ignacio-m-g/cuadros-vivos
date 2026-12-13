@@ -13,7 +13,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 100 + ((project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 0)
-        versionName = "0.22-poc"
+        versionName = "0.23-poc"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Ninguna prueba debe quedarse colgada: a los tres minutos se da por fallida.
         testInstrumentationRunnerArguments["timeout_msec"] = "180000"

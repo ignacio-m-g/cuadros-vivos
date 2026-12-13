@@ -24,6 +24,11 @@ class FrameClient(private val ip: String) {
     var lastError: String = ""
         private set
 
+    /** Código HTTP con que el cuadro rechazó la última llamada; 0 si no llegó a contestar o fue bien. */
+    @Volatile
+    var lastStatus: Int = 0
+        private set
+
     /** Lo que contestó el cuadro a la última subida aceptada (recortado). */
     @Volatile
     var lastReply: String = ""
@@ -70,11 +75,13 @@ class FrameClient(private val ip: String) {
      * lastError y devuelve null. "read" devuelve null si la respuesta no vale.
      */
     private fun <T> run(client: OkHttpClient, build: () -> Request, read: (Response) -> T?): T? {
+        lastStatus = 0
         return try {
             val call = client.newCall(build())
             inFlight = call
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
+                    lastStatus = resp.code
                     val body = try {
                         resp.body?.string() ?: ""
                     } catch (e: Exception) {
@@ -158,6 +165,35 @@ class FrameClient(private val ip: String) {
         ) { resp ->
             // La imagen ya está aceptada (HTTP 200). El texto de la respuesta solo interesa para el
             // registro, y se lee únicamente si el cuadro dice cuánto ocupa: así nunca se queda esperando.
+            val body = resp.body
+            val length = body?.contentLength() ?: -1L
+            try {
+                if (body != null && length in 1L..4096L) body.string() else ""
+            } catch (e: Exception) {
+                ""
+            }
+        }
+        if (reply == null) return false
+        lastReply = reply.replace('\n', ' ').take(90)
+        return true
+    }
+
+    /**
+     * POST /image/dataUpload: datos ya tramados, cuatro bits por punto, que el cuadro pinta
+     * directamente, sin descomprimir ni volver a tramar (véase engine/Panel).
+     */
+    fun dataUpload(raw: ByteArray, filename: String): Boolean {
+        val reply = run(
+            rawUploader,
+            {
+                val body = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("dithered_image", filename, raw.toRequestBody("application/octet-stream".toMediaType()))
+                    .build()
+                val u = url("image/dataUpload").addQueryParameter("filename", filename).build()
+                Request.Builder().url(u).post(body).build()
+            },
+        ) { resp ->
             val body = resp.body
             val length = body?.contentLength() ?: -1L
             try {
@@ -299,6 +335,15 @@ class FrameClient(private val ip: String) {
          */
         private val uploader: OkHttpClient = transfer.newBuilder()
             .retryOnConnectionFailure(false)
+            .build()
+
+        /**
+         * Envío en bruto: son más de 3 MB y puede que el cuadro no conteste hasta haber pintado,
+         * así que se le espera más antes de darlo por perdido.
+         */
+        private val rawUploader: OkHttpClient = uploader.newBuilder()
+            .readTimeout(100, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
             .build()
 
         private val quick: OkHttpClient = OkHttpClient.Builder()

@@ -1059,6 +1059,29 @@ class InterfazTest {
     }
 
     @Test
+    fun laPruebaDelEnvioExactoPreguntaComoSeVeYLoActiva() = prueba {
+        abrir("rooms", "Identificar cuadros")
+        assertTrue(hay("Está sin activar: pruébalo una vez y di cómo se ve.", parcial = true))
+        compose.onNodeWithText("Probar envío exacto").performScrollTo().performClick()
+        esperar(120, "la pregunta de cómo se ve") { hay("¿Cómo se ve la tarjeta de prueba?") }
+        // La tarjeta ha ido punto por punto a los dos grandes y a nadie más; aún no hay nada activado.
+        assertEquals(1, izq.brutos.size)
+        assertEquals(1, der.brutos.size)
+        assertEquals(0, izq.uploads().size)
+        assertEquals(0, peq.uploads().size)
+        assertTrue(Store.load(Lab.ctx).frames.none { it.raw })
+
+        compose.onNodeWithText("Se ve bien: activar").performClick()
+        esperar(5, "que quede activado") { hay("Activado en Marco grande Izq, Marco grande Der.", parcial = true) }
+        assertTrue(Store.load(Lab.ctx).frames.filter { it.id != "demo-s" }.all { it.raw })
+        assertFalse(Store.load(Lab.ctx).frames.first { it.id == "demo-s" }.raw)
+        assertTrue(hay("2160×3060 · vertical · BLOOMIN8 28,5″ · Spectra 6 · envío exacto"))
+        assertTrue(hay("Envío exacto activado", parcial = true))
+        // Después de la prueba se ofrece volver a poner lo que había.
+        compose.onNodeWithText("Volver a poner lo que había").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
     fun sePreparaUnaObraParaTintaYSeEnviaTalCual() = prueba {
         abrir("prep")
         esperar(20, "el diálogo de preparar") { hay("Preparar para tinta") }
@@ -1099,7 +1122,7 @@ class InterfazTest {
         esperar(120, "que termine el envío") { terminado("Enviadas") }
         assertEquals("Enviadas 1. $enviadasTodas", Wall.status)
         assertArrayEquals(Ink.transport(pending.file)!!.first, izq.enPantalla())
-        assertTrue(Lab.registro().contains("se envía tal cual"))
+        assertTrue(Lab.registro().contains("imagen preparada para tinta; se envía sin reescalar ni ajustar"))
     }
 
     @Test

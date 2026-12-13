@@ -60,6 +60,7 @@ import app.cuadrosvivos.data.Gallery
 import app.cuadrosvivos.data.Scene
 import app.cuadrosvivos.data.Scenes
 import app.cuadrosvivos.data.Store
+import app.cuadrosvivos.engine.Panel
 import app.cuadrosvivos.engine.Renderer
 import app.cuadrosvivos.frame.BleDevice
 import app.cuadrosvivos.frame.BleWaker
@@ -205,6 +206,7 @@ fun FrameDialog(ctx: Context, initial: Frame, onDismiss: () -> Unit, onSave: (Fr
     var mac by remember { mutableStateOf(initial.bleMac) }
     var model by remember { mutableStateOf(initial.model) }
     var mat by remember { mutableStateOf(initial.mat) }
+    var raw by remember { mutableStateOf(initial.raw) }
     var scanning by remember { mutableStateOf(false) }
     var found by remember { mutableStateOf(listOf<BleDevice>()) }
     var scanNote by remember { mutableStateOf("") }
@@ -236,6 +238,16 @@ fun FrameDialog(ctx: Context, initial: Frame, onDismiss: () -> Unit, onSave: (Fr
                     Switch(checked = mat, onCheckedChange = { mat = it })
                     Text("  Lleva paspartú")
                 }
+                if (Panel.rawFor(initial.targetWidth, initial.targetHeight)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Switch(checked = raw, onCheckedChange = { raw = it })
+                        Text("  Envío exacto, punto por punto")
+                    }
+                    Text(
+                        "Lo preparado para tinta llega al panel sin pasar por JPEG. Compruébalo antes en Casa → «Probar envío exacto».",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 TextButton(enabled = !scanning, onClick = {
                     scanning = true
                     scanNote = "Buscando…"
@@ -262,7 +274,7 @@ fun FrameDialog(ctx: Context, initial: Frame, onDismiss: () -> Unit, onSave: (Fr
             TextButton(
                 enabled = ip.isNotBlank(),
                 onClick = {
-                    onSave(initial.copy(name = name.trim(), ip = ip.trim(), bleMac = mac.trim().uppercase(), model = model.trim(), mat = mat))
+                    onSave(initial.copy(name = name.trim(), ip = ip.trim(), bleMac = mac.trim().uppercase(), model = model.trim(), mat = mat, raw = raw))
                 },
             ) { Text("Guardar") }
         },

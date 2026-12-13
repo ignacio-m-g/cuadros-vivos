@@ -69,11 +69,28 @@ al cuadro que cuelgue a la izquierda.
 El resultado es un PNG a la resolución exacta del cuadro, que queda en la biblioteca con una vista
 reducida y una nota de sus ajustes (`.img`, `.img.pv`, `.img.ink`).
 
-**Envío sin retoques.** La API local del cuadro solo admite JPEG (`/upload`), así que el PNG no
-puede viajar como tal: se codifica en JPEG de calidad 100, a su tamaño exacto y sin ajuste de
-imagen, y eso es lo único que se le hace. Vale igual para un PNG de colores puros preparado fuera
-de la app y compartido con ella: se reconoce por sus colores. Si la imagen preparada se pone en un
-cuadro de otro tamaño, o se amplía a mano, se recompone como cualquier otra y se avisa.
+**Envío sin retoques.** Lo preparado nunca se reescala ni recibe el ajuste de imagen. Cómo llega
+al panel depende del cuadro:
+
+- **Como JPEG** (`/upload`, lo único que admite la subida normal): calidad 100 y tamaño exacto.
+  No es idéntico al PNG. El codificador de Android guarda el color a media resolución (4:2:0), así
+  que el borde de lo rojo pierde nitidez; el negro y el blanco no cambian. Además el cuadro vuelve
+  a tramar lo que recibe.
+- **Envío exacto, punto por punto** (`/image/dataUpload`, solo el panel de 28,5″ en vertical): la
+  imagen viaja ya como tintas, cuatro bits por punto, y el cuadro la pinta sin descomprimir ni
+  tramar. La API del fabricante solo dice que esa ruta admite «datos ya tramados»; el formato (dos
+  puntos por byte, el izquierdo en los bits altos; negro 1, blanco 2, amarillo 3, rojo 4, azul 6,
+  verde 7; 3.304.800 bytes) es el del proyecto público
+  [bloomin8-esp32-photoframe-server-bridge](https://github.com/EarlOu/bloomin8-esp32-photoframe-server-bridge).
+  Por eso va desactivado hasta comprobarlo en cada cuadro: ⚙ → Casa → «Probar envío exacto» manda
+  una tarjeta con las seis tintas y pregunta cómo se ve. Si el cuadro rechaza la ruta, la imagen va
+  como JPEG y el envío exacto se desactiva solo en ese cuadro. El cuadro no guarda estos datos
+  entre sus imágenes: cada envío sustituye al anterior (`cuadrosvivos.bin`).
+
+Vale igual para un PNG de colores puros preparado fuera de la app y compartido con ella: se
+reconoce por sus colores. Entre las anteriores de cada cuadro queda el PNG original, sin pérdida.
+Si la imagen preparada se pone en un cuadro de otro tamaño, o se amplía a mano, se recompone como
+cualquier otra y se avisa.
 
 ## Pruebas
 
@@ -88,10 +105,13 @@ cuadros ni claves: usan cuadros BLOOMIN8 simulados (la misma API HTTP local) y s
 - `FlujoTest`: de la petición a los cuadros (interpretar, buscar, revisar, generar, asignar, enviar, escenas, programación…).
 - `InterfazTest`: la app manejada en pantalla (tocar, escribir, deslizar y arrastrar).
 - `DecoradorTest`: la casa y sus grupos, la voz y las escenas por puestos, la preparación para
-  tinta sobre una pintura de ejemplo (recorte, papel, sellos, colocación), el envío tal cual e identificar.
+  tinta sobre una pintura de ejemplo (recorte, papel, sellos, colocación), el envío sin retoques,
+  el envío exacto punto por punto (empaquetado, vuelta a JPEG si el cuadro no lo admite, tarjeta de
+  prueba) e identificar.
 
-Las pruebas de tinta dejan en la rama `screens` (`tests/tinta-*.png`) lo que produce el motor de
-verdad, para poder verlo.
+Las pruebas de tinta dejan en la rama `screens` lo que produce el motor de verdad, para poder
+verlo (`tests/tinta-*.png`, `tests/tarjeta-prueba.png`), y lo que hace el codificador JPEG del
+sistema con el rojo (`tests/jpeg-del-sistema.txt`).
 
 Cada compilación las ejecuta en el emulador (`scripts/tests.sh`) y publica el resumen en la rama
 `screens`, en `tests/resumen.txt`, junto a las capturas. En local, con un emulador abierto:
@@ -123,8 +143,11 @@ programadas en segundo plano.
 ## Pendiente de validar con los cuadros reales
 
 - La preparación para tinta solo se ha probado con una pintura sintética. Falta verla con
-  originales de museo y en el panel: que el recorte automático acierte, que el papel quede limpio
-  y que el JPEG de calidad 100 salga en el cuadro sin puntos de color.
+  originales de museo y en el panel: que el recorte automático acierte y que el papel quede limpio.
+- El envío exacto no se ha probado con ningún cuadro: el formato sale de un proyecto de terceros.
+  Falta ver la tarjeta de prueba en los de 28,5″ (firmware 0.3.1): que los colores coincidan con
+  su nombre, que no salga girada y qué contesta el cuadro. Para el de 13,3″ no hay formato conocido.
+- Como JPEG, falta ver en el panel cuánto se nota el borde del rojo y si aparecen puntos de color.
 - La rotación de fotos dentro del cuadro: sube sin mostrar (`show_now=0`) y después ordena
   `/show` con `play_type` 1, el mismo camino que falló al enviar.
 - Nombres de modelo de Gemini (editables en Ajustes).

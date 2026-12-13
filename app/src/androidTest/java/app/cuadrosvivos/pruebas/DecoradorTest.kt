@@ -28,8 +28,10 @@ import app.cuadrosvivos.engine.InkScan
 import app.cuadrosvivos.engine.InkSpec
 import app.cuadrosvivos.engine.Look
 import app.cuadrosvivos.engine.Looks
+import app.cuadrosvivos.engine.Panel
 import app.cuadrosvivos.engine.Renderer
 import app.cuadrosvivos.frame.History
+import app.cuadrosvivos.frame.Pusher
 import app.cuadrosvivos.ui.Demo
 import app.cuadrosvivos.ui.startSpec
 import app.cuadrosvivos.ui.wallCaption
@@ -755,7 +757,10 @@ class DecoradorTest {
         assertEquals(100, expected.second)
         assertArrayEquals(expected.first, izq.enPantalla())
         assertEquals(Pair(2160, 3060), Img.medida(izq.enPantalla()))
-        assertTrue(Lab.registro().contains("Marco grande Izq: imagen preparada para tinta; se envía tal cual (JPEG de calidad 100"))
+        assertTrue(Lab.registro().contains("Marco grande Izq: imagen preparada para tinta; se envía sin reescalar ni ajustar (JPEG de calidad 100"))
+        // Sin el envío exacto activado no se intenta el envío en bruto.
+        assertEquals(0, izq.enBruto().size)
+        assertFalse(Store.load(ctx).frames.first { it.id == "izq" }.rawShown)
 
         // Y en ese JPEG los colores siguen siendo los del panel.
         val got = BitmapFactory.decodeByteArray(expected.first, 0, expected.first.size)
@@ -915,6 +920,314 @@ class DecoradorTest {
         assertArrayEquals(sent, der.enPantalla())
         assertEquals(Pair(1200, 1600), Img.medida(peq.enPantalla()))
         assertFalse(sent.contentEquals(peq.enPantalla()))
+    }
+
+    // ------------------------------------------------------------ Envío exacto, punto por punto
+
+    /** Factores de muestreo de cada componente (Y, Cb, Cr), leídos de la cabecera de un JPEG. */
+    private fun muestreo(jpeg: ByteArray): String {
+        var i = 2
+        while (i + 9 < jpeg.size) {
+            if ((jpeg[i].toInt() and 0xFF) != 0xFF) return "cabecera no reconocida"
+            val marker = jpeg[i + 1].toInt() and 0xFF
+            val length = ((jpeg[i + 2].toInt() and 0xFF) shl 8) or (jpeg[i + 3].toInt() and 0xFF)
+            if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+                val parts = ArrayList<String>()
+                val count = jpeg[i + 9].toInt() and 0xFF
+                for (c in 0 until count) {
+                    val at = i + 11 + c * 3
+                    if (at >= jpeg.size) break
+                    val hv = jpeg[at].toInt() and 0xFF
+                    parts.add("${hv shr 4}x${hv and 0x0F}")
+                }
+                return parts.joinToString(", ") + (if (marker == 0xC2) " (progresivo)" else "")
+            }
+            if (marker == 0xDA) break
+            i += 2 + length
+        }
+        return "sin segmento SOF"
+    }
+
+    @Test
+    fun lasSeisTintasSeEmpaquetanDosPorByte() {
+        // El mismo caso que comprueba el proyecto del que sale el formato: negro, blanco, amarillo,
+        // rojo, azul y verde dan los bytes 12, 34 y 67 (en hexadecimal).
+        val inks = intArrayOf(Panel.BLACK, Panel.WHITE, Panel.YELLOW, Panel.RED, Panel.BLUE, Panel.GREEN)
+        assertArrayEquals(byteArrayOf(0x12, 0x34, 0x67), Panel.pack(inks, 6, 1))
+        // Girada media vuelta, el último punto pasa a ser el primero.
+        assertArrayEquals(byteArrayOf(0x76, 0x43, 0x21), Panel.pack(inks, 6, 1, true))
+        // Dos filas: de arriba abajo, y cada una de izquierda a derecha.
+        val two = intArrayOf(Panel.RED, Panel.WHITE, Panel.BLACK, Panel.BLUE)
+        assertArrayEquals(byteArrayOf(0x42, 0x16), Panel.pack(two, 2, 2))
+        assertArrayEquals(byteArrayOf(0x61, 0x24), Panel.pack(two, 2, 2, true))
+        // Ida y vuelta sin perder nada.
+        assertArrayEquals(inks, Panel.unpack(Panel.pack(inks, 6, 1) ?: ByteArray(0), 6, 1))
+        assertArrayEquals(two, Panel.unpack(Panel.pack(two, 2, 2) ?: ByteArray(0), 2, 2))
+        // Un punto que no es tinta pura, o un ancho impar, no se empaqueta.
+        assertNull(Panel.pack(intArrayOf(Panel.BLACK, Color.rgb(200, 200, 200)), 2, 1))
+        assertNull(Panel.pack(intArrayOf(Panel.BLACK, Panel.WHITE, Panel.RED), 3, 1))
+        assertNull(Panel.unpack(byteArrayOf(0x12), 6, 1))
+        // Solo existe para el panel de 28,5″ colgado en vertical.
+        assertTrue(Panel.rawFor(2160, 3060))
+        assertFalse(Panel.rawFor(3060, 2160))
+        assertFalse(Panel.rawFor(1200, 1600))
+    }
+
+    @Test
+    fun elJpegDelSistemaTocaElBordeDelRojoYElEnvioExactoNo() {
+        // Rayas rojas de tres puntos sobre blanco, como los trazos de un sello.
+        val w = 96
+        val h = 96
+        val px = IntArray(w * h) { i -> if ((i % w) % 6 < 3) Panel.RED else Panel.WHITE }
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bitmap.setPixels(px, 0, w, 0, 0, w, h)
+        val jpeg = Ink.transport(bitmap).first
+        val back = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+        assertEquals(Pair(w, h), Pair(back.width, back.height))
+        val got = IntArray(w * h)
+        back.getPixels(got, 0, w, 0, 0, w, h)
+        var worst = 0
+        var off = 0
+        for (i in px.indices) {
+            val d = maxOf(
+                abs(Color.red(px[i]) - Color.red(got[i])),
+                abs(Color.green(px[i]) - Color.green(got[i])),
+                abs(Color.blue(px[i]) - Color.blue(got[i])),
+            )
+            if (d > worst) worst = d
+            if (d > 32) off++
+        }
+        // Lo que hace el codificador del sistema queda apuntado junto a los resultados, para saberlo.
+        apuntar(
+            "jpeg-del-sistema.txt",
+            "muestreo de color (Y, Cb, Cr): ${muestreo(jpeg)}\n" +
+                "rayas rojas de 3 puntos, calidad 100: error máximo $worst de 255; " +
+                "$off de ${px.size} puntos se apartan más de 32\n",
+        )
+        // En bruto no hay nada que se pueda apartar: cada punto vuelve tal como salió.
+        assertArrayEquals(px, Panel.unpack(Panel.pack(bitmap) ?: ByteArray(0), w, h))
+        bitmap.recycle()
+        back.recycle()
+    }
+
+    @Test
+    fun conElEnvioExactoLoPreparadoLlegaAlPanelPuntoPorPunto() = runBlocking {
+        val cfg = casa()
+        val file = pintura()
+        val frame = cfg.frames.first { it.id == "izq" }
+        val item = Assistant.prepare(ctx, file, "Rama de ciruelo", frame, examen(file), startSpec(cfg, frame))
+        val made = item.full ?: throw AssertionError("Sin fichero")
+        // Activado solo en el izquierdo. A enviar se le pasa el cuadro como lo tenía la pantalla, sin
+        // la marca: lo que cuenta es lo guardado.
+        Assistant.setExact(ctx, listOf("izq"), true)
+        val result = Assistant.send(ctx, listOf(Pair(frame, pendienteDe(item)))) { }
+        assertEquals(listOf("izq"), result.second)
+
+        // No ha habido JPEG: un único envío en bruto, de medio byte por punto.
+        assertEquals(0, izq.uploads().size)
+        assertEquals(1, izq.enBruto().size)
+        assertEquals(Panel.RAW_FILE, izq.enBruto().first().query["filename"])
+        val raw = izq.brutos.first()
+        assertEquals(2160 * 3060 / 2, raw.size)
+        assertTrue(izq.pintaBruto)
+
+        // Y lo que recibe el panel es, punto por punto, la imagen preparada: ni uno distinto.
+        val bitmap = BitmapFactory.decodeFile(made.path)
+        val expected = IntArray(2160 * 3060)
+        bitmap.getPixels(expected, 0, 2160, 0, 0, 2160, 3060)
+        bitmap.recycle()
+        val got = Panel.unpack(raw, 2160, 3060) ?: throw AssertionError("El envío no mide lo que el panel")
+        assertTrue("El panel recibe exactamente los puntos preparados", expected.contentEquals(got))
+        assertTrue("Con el rojo de los sellos", got.count { it == Panel.RED } > 500)
+        assertTrue(Lab.registro().contains("Marco grande Izq: imagen preparada para tinta; se envía tal cual, punto por punto"))
+        assertTrue(Lab.registro().contains("Marco grande Izq: imagen enviada punto por punto, en bruto (3227 KB"))
+
+        // Entre las anteriores del cuadro queda el original sin pérdida; la miniatura, hecha.
+        val past = History.list(ctx, "izq").first()
+        assertArrayEquals(made.readBytes(), past.readBytes())
+        assertTrue(Pusher.thumbFile(ctx, "izq").exists())
+        val stored = Store.load(ctx).frames.first { it.id == "izq" }
+        assertTrue(stored.rawShown)
+        assertEquals("", stored.lastFile)
+
+        // Volver a ponerla desde las anteriores también va punto por punto, idéntica.
+        val again = Assistant.send(ctx, listOf(Pair(frame, Assistant.pendingOf(bandeja(past, "Anterior"), past)))) { }
+        assertEquals(listOf("izq"), again.second)
+        assertEquals(2, izq.brutos.size)
+        assertArrayEquals(raw, izq.brutos[1])
+        assertEquals(0, izq.uploads().size)
+
+        // El otro grande no lo tiene activado: la misma clase de imagen le llega como JPEG.
+        val right = cfg.frames.first { it.id == "der" }
+        val forRight = Assistant.prepare(ctx, file, "Rama de ciruelo", right, examen(file), startSpec(cfg, right))
+        val rightFile = forRight.full ?: throw AssertionError("Sin fichero")
+        Assistant.send(ctx, listOf(Pair(right, pendienteDe(forRight)))) { }
+        assertEquals(0, der.enBruto().size)
+        assertEquals(1, der.uploads().size)
+        assertArrayEquals(Ink.transport(rightFile)?.first, der.enPantalla())
+    }
+
+    @Test
+    fun siElCuadroNoAdmiteElEnvioExactoLaImagenVaComoJpegYSeDesactiva() = runBlocking {
+        val cfg = casa()
+        val file = pintura()
+        val frame = cfg.frames.first { it.id == "izq" }
+        val item = Assistant.prepare(ctx, file, "Rama", frame, examen(file), startSpec(cfg, frame))
+        val made = item.full ?: throw AssertionError("Sin fichero")
+        Assistant.setExact(ctx, listOf("izq"), true)
+        izq.admiteBruto = false
+
+        val result = Assistant.send(ctx, listOf(Pair(frame, pendienteDe(item)))) { }
+        assertEquals("La imagen llega de todos modos", listOf("izq"), result.second)
+        assertEquals(1, izq.enBruto().size)
+        assertEquals(0, izq.brutos.size)
+        assertEquals(1, izq.uploads().size)
+        assertArrayEquals(Ink.transport(made)?.first, izq.enPantalla())
+        assertFalse("Queda desactivado en ese cuadro", Store.load(ctx).frames.first { it.id == "izq" }.raw)
+        assertTrue(Lab.registro().contains("Marco grande Izq: no admite el envío exacto (HTTP 404"))
+        assertTrue(Lab.registro().contains("Marco grande Izq: la imagen va como JPEG"))
+
+        // La vez siguiente ya ni lo intenta.
+        Assistant.send(ctx, listOf(Pair(frame, pendienteDe(item)))) { }
+        assertEquals(1, izq.enBruto().size)
+        assertEquals(2, izq.uploads().size)
+    }
+
+    @Test
+    fun trasIdentificarLoPreparadoVuelveAlCuadroSinPerdida() = runBlocking {
+        val cfg = casa()
+        val file = pintura()
+        val left = cfg.frames.first { it.id == "izq" }
+        val right = cfg.frames.first { it.id == "der" }
+        val a = Assistant.prepare(ctx, file, "Rama", left, examen(file), startSpec(cfg, left))
+        val b = Assistant.prepare(ctx, file, "Rama", right, examen(file), startSpec(cfg, right))
+        Assistant.setExact(ctx, listOf("izq"), true)
+        Assistant.send(ctx, listOf(Pair(left, pendienteDe(a)), Pair(right, pendienteDe(b)))) { }
+        assertEquals(1, izq.brutos.size)
+        assertEquals(1, der.uploads().size)
+        val jpegRight = der.enPantalla()
+
+        // Identificar pone su tarjeta como JPEG en todos, y no entra en las anteriores.
+        Assistant.identify(ctx) { }
+        assertEquals(1, izq.uploads().size)
+        assertFalse(izq.pintaBruto)
+        assertFalse(Store.load(ctx).frames.first { it.id == "izq" }.rawShown)
+        assertEquals(2, der.uploads().size)
+
+        // Al reponer, el izquierdo recibe otra vez sus puntos exactos y el derecho, su mismo JPEG:
+        // lo guardado entre las anteriores es el PNG original, que nunca se sube como tal.
+        val back = Assistant.restore(ctx) { }
+        assertTrue(back, back.startsWith("Imagen anterior repuesta en 2 cuadro(s)."))
+        assertEquals(2, izq.brutos.size)
+        assertArrayEquals(izq.brutos[0], izq.brutos[1])
+        assertTrue(izq.pintaBruto)
+        assertEquals(1, izq.uploads().size)
+        assertEquals(3, der.uploads().size)
+        assertArrayEquals(jpegRight, der.enPantalla())
+        assertEquals(0xFF, der.enPantalla()[0].toInt() and 0xFF)
+        assertEquals(0xD8, der.enPantalla()[1].toInt() and 0xFF)
+    }
+
+    @Test
+    fun laTarjetaDePruebaSoloLlevaTintasPurasYCadaColorEnSuSitio() {
+        val card = Panel.testCard(2, "Marco grande Der", 2160, 3060)
+        assertEquals(2160, card.width)
+        assertEquals(3060, card.height)
+        guardar("tarjeta-prueba.png", card)
+        // Todos sus puntos son tinta pura: se puede empaquetar entera.
+        val raw = Panel.pack(card) ?: throw AssertionError("La tarjeta tiene puntos que no son tinta pura")
+        assertEquals(2160 * 3060 / 2, raw.size)
+
+        // Franja roja arriba y, en dos filas de tres, cada tinta en su recuadro.
+        assertEquals(Panel.RED, card.getPixel(1080, 30))
+        val centres = floatArrayOf(0.2f, 0.5f, 0.8f)
+        val rows = floatArrayOf(0.23f, 0.23f + 0.31f * 2160f / 3060f)
+        for (k in 0 until 6) {
+            val x = (2160 * centres[k % 3]).toInt()
+            val y = (3060 * rows[k / 3]).toInt()
+            assertEquals("Recuadro ${Panel.INK_NAMES[k]}", Panel.INKS[k], card.getPixel(x, y))
+        }
+
+        // Los grises son solo puntos negros sobre blanco: una cuarta parte, la mitad y tres cuartas partes.
+        val grayTop = (3060 * 0.615f).toInt()
+        val grayHeight = (3060 * 0.075f).toInt()
+        val grayWidth = (2160 * 0.26f).toInt()
+        val shares = floatArrayOf(0.25f, 0.5f, 0.75f)
+        for (k in 0 until 3) {
+            val left = (2160 * centres[k] - grayWidth / 2f).toInt()
+            val mix = mezclaEn(card, left, grayTop, left + grayWidth, grayTop + grayHeight)
+            cerca("Negro del gris ${k + 1}", shares[k], mix[0], 0.01f)
+            cerca("Blanco del gris ${k + 1}", 1f - shares[k], mix[1], 0.01f)
+            assertEquals("Los grises no llevan color", 0f, mix[2] + mix[3], 0f)
+        }
+
+        // Líneas de un punto de ancho, una de cada cuatro columnas: negras a la izquierda, rojas a la derecha.
+        val lineTop = (3060 * 0.765f).toInt()
+        val lineHeight = (3060 * 0.05f).toInt()
+        val lineWidth = (2160 * 0.38f).toInt()
+        val blackLeft = (2160 * 0.08f).toInt()
+        val redLeft = (2160 * 0.54f).toInt()
+        val blackLines = mezclaEn(card, blackLeft, lineTop, blackLeft + lineWidth, lineTop + lineHeight)
+        cerca("Líneas negras", 0.25f, blackLines[0], 0.01f)
+        assertEquals(0f, blackLines[2] + blackLines[3], 0f)
+        val redLines = mezclaEn(card, redLeft, lineTop, redLeft + lineWidth, lineTop + lineHeight)
+        cerca("Líneas rojas", 0.25f, redLines[2], 0.01f)
+        assertEquals(0f, redLines[0] + redLines[3], 0f)
+
+        // Y está rotulada: hay tinta negra en el título y bajo los recuadros.
+        val title = mezclaEn(card, 200, (3060 * 0.05f).toInt(), 1960, (3060 * 0.13f).toInt())
+        assertTrue("El título está escrito (${title[0]})", title[0] > 0.02f)
+        val names = mezclaEn(card, 100, 930, 2060, 1060)
+        assertTrue("Los nombres de las tintas están escritos (${names[0]})", names[0] > 0.01f)
+        card.recycle()
+    }
+
+    @Test
+    fun laPruebaDelEnvioExactoSoloTocaLosCuadrosDe28YNoActivaNadaPorSiSola() = runBlocking {
+        casa()
+        val first = Assistant.testExact(ctx) { }
+        assertEquals("Tarjeta de prueba enviada punto por punto a 2 cuadro(s). Tardan en torno a medio minuto en repintar.", first.first)
+        assertEquals(listOf("izq", "der"), first.second)
+        assertEquals(1, izq.brutos.size)
+        assertEquals(1, der.brutos.size)
+        assertEquals(0, izq.uploads().size)
+        assertEquals("El pequeño no tiene envío exacto: ni se le despierta", 0, peq.hits.size)
+        // Cada cuadro recibe su tarjeta, con su número, tal como se dibujó.
+        val card = Panel.testCard(1, "Marco grande Izq", 2160, 3060)
+        assertArrayEquals(Panel.pack(card), izq.brutos.first())
+        assertFalse(izq.brutos.first().contentEquals(der.brutos.first()))
+        // Probar no activa nada ni entra en las anteriores.
+        assertTrue(Store.load(ctx).frames.none { it.raw })
+        assertEquals(0, History.list(ctx, "izq").size)
+
+        // «Sale cabeza abajo»: queda girada media vuelta y sin activar; la prueba siguiente ya va girada.
+        Assistant.setExact(ctx, listOf("izq"), false, true)
+        var left = Store.load(ctx).frames.first { it.id == "izq" }
+        assertTrue(left.rawFlip)
+        assertFalse(left.raw)
+        Assistant.testExact(ctx) { }
+        assertArrayEquals(Panel.pack(card, true), izq.brutos[1])
+        val straight = Panel.unpack(izq.brutos[0], 2160, 3060) ?: throw AssertionError("Tamaño inesperado")
+        val turned = Panel.unpack(izq.brutos[1], 2160, 3060) ?: throw AssertionError("Tamaño inesperado")
+        assertEquals(straight[0], turned[turned.size - 1])
+        assertEquals(Panel.RED, turned[turned.size - 1 - (2160 * 40 + 1000)])
+        card.recycle()
+
+        // «Se ve bien»: activado. «No se ve bien»: desactivado, sin tocar el giro.
+        Assistant.setExact(ctx, listOf("izq", "der"), true)
+        assertTrue(Store.load(ctx).frames.filter { it.id != "peq" }.all { it.raw })
+        assertTrue(Lab.registro().contains("Envío exacto en Marco grande Izq, Marco grande Der: activado"))
+        Assistant.setExact(ctx, listOf("der"), false)
+        left = Store.load(ctx).frames.first { it.id == "izq" }
+        assertTrue(left.raw && left.rawFlip)
+        assertFalse(Store.load(ctx).frames.first { it.id == "der" }.raw)
+
+        // Si un cuadro no lo admite, se dice cuál y no se le manda la tarjeta de otra forma.
+        der.admiteBruto = false
+        val second = Assistant.testExact(ctx) { }
+        assertTrue(second.first, second.first.startsWith("Tarjeta de prueba enviada a 1 de 2. Marco grande Der: no admite el envío exacto."))
+        assertEquals(listOf("izq"), second.second)
+        assertEquals(0, der.uploads().size)
     }
 
     // ------------------------------------------------------------ Identificar

@@ -352,6 +352,17 @@ class FakeFrame(val name: String, val width: Int = 2160, val height: Int = 3060)
     /** Subidas que el cuadro rechaza antes de aceptar la siguiente. */
     val fallosDeSubida = AtomicInteger(0)
 
+    /** Admite el envío en bruto (/image/dataUpload), como el panel de 28,5″. Si no, contesta que no existe. */
+    @Volatile
+    var admiteBruto: Boolean = true
+
+    /** Envíos en bruto recibidos, en orden: lo que el cuadro pintó directamente, sin guardarlo en sus galerías. */
+    val brutos = CopyOnWriteArrayList<ByteArray>()
+
+    /** Lo último que pintó fue un envío en bruto (y no una imagen de sus galerías). */
+    @Volatile
+    var pintaBruto: Boolean = false
+
     /** La próxima subida se guarda y se muestra, pero su respuesta no llega al móvil. */
     @Volatile
     var perderRespuesta: Boolean = false
@@ -496,6 +507,9 @@ class FakeFrame(val name: String, val width: Int = 2160, val height: Int = 3060)
 
     fun shows(): List<Hit> = hits.filter { it.path == "/show" }
 
+    /** Peticiones de envío en bruto recibidas, las aceptara o no. */
+    fun enBruto(): List<Hit> = hits.filter { it.path == "/image/dataUpload" }
+
     fun count(path: String): Int = hits.count { it.path == path }
 
     /** Lo que el cuadro tiene ahora mismo en pantalla. */
@@ -569,6 +583,7 @@ class FakeFrame(val name: String, val width: Int = 2160, val height: Int = 3060)
             if (query["show_now"] == "1") {
                 shown = key
                 playType = 0
+                pintaBruto = false
             }
             note(request, path)
             if (perderRespuesta) {
@@ -576,6 +591,15 @@ class FakeFrame(val name: String, val width: Int = 2160, val height: Int = 3060)
                 return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
             }
             return jsonResponse("{\"status\":100,\"path\":\"$key\"}")
+        }
+        if (path == "/image/dataUpload" && method == "POST") {
+            val bytes = filePart(request)
+            note(request, path)
+            if (!admiteBruto) return MockResponse().setResponseCode(404).setBody("ruta desconocida")
+            // Lo pinta tal cual llega: ni lo guarda en sus galerías ni cambia la imagen que dice mostrar.
+            brutos.add(bytes)
+            pintaBruto = true
+            return jsonResponse("{\"status\":100}")
         }
         if (path == "/show" && method == "POST") {
             val json = JSONObject(request.body.readUtf8())

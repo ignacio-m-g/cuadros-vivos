@@ -1,6 +1,7 @@
 package app.cuadrosvivos.ai
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
 import app.cuadrosvivos.data.Config
 import app.cuadrosvivos.data.Frame
@@ -13,6 +14,7 @@ import app.cuadrosvivos.engine.InkScan
 import app.cuadrosvivos.engine.InkSpec
 import app.cuadrosvivos.engine.Look
 import app.cuadrosvivos.engine.Looks
+import app.cuadrosvivos.engine.Panel
 import app.cuadrosvivos.engine.Renderer
 import app.cuadrosvivos.frame.Delivery
 import app.cuadrosvivos.frame.History
@@ -93,6 +95,50 @@ object Assistant {
         } else {
             Pending(item, file, item.cx, item.cy, 1f)
         }
+    }
+
+    /** Una imagen ya compuesta para su cuadro y lista para salir. */
+    private class Composed(
+        val frame: Frame,
+        val pending: Pending,
+        val jpeg: ByteArray,
+        val raw: ByteArray? = null,
+        val keep: ByteArray? = null,
+    )
+
+    /** Lo que viaja de una imagen preparada: el JPEG y, si el cuadro lo tiene comprobado, sus puntos en bruto. */
+    private class Exact(val jpeg: ByteArray, val quality: Int, val raw: ByteArray?)
+
+    /**
+     * Una imagen ya preparada que mide justo lo que el cuadro, lista para viajar sin tocarla. En
+     * un cuadro con el envío exacto comprobado va además punto por punto, que es como llega al
+     * panel idéntica; el JPEG queda de reserva y para la miniatura.
+     */
+    private fun exact(frame: Frame, file: File): Exact? {
+        val bitmap = try {
+            BitmapFactory.decodeFile(file.path)
+        } catch (e: Throwable) {
+            null
+        } ?: return null
+        val fits = bitmap.width == frame.targetWidth && bitmap.height == frame.targetHeight
+        val raw = if (fits && frame.raw && Panel.rawFor(frame.targetWidth, frame.targetHeight)) Panel.pack(bitmap, frame.rawFlip) else null
+        val jpeg = Ink.transport(bitmap)
+        bitmap.recycle()
+        return Exact(jpeg.first, jpeg.second, raw)
+    }
+
+    /** Una de las anteriores de un cuadro, lista para volver a él sin recomponerla si aún le vale. */
+    private fun again(frame: Frame, file: File): Delivery? {
+        if (Ink.exactFor(file, frame.targetWidth, frame.targetHeight)) {
+            val direct = exact(frame, file)
+            if (direct != null) return Delivery(frame, direct.jpeg, false, direct.raw)
+        }
+        if (!Ink.isPng(file)) return Delivery(frame, file.readBytes(), false)
+        // Un PNG que ya no le vale tal cual (el cuadro ha cambiado de tamaño): se compone de nuevo.
+        val bitmap = Renderer.fit(file, frame.targetWidth, frame.targetHeight, 0.5f, 0.5f, 1f, Ink.NEUTRAL) ?: return null
+        val bytes = Renderer.toJpeg(bitmap)
+        bitmap.recycle()
+        return Delivery(frame, bytes, false)
     }
 
     private fun targets(cfg: Config, order: Order): List<Frame> {
@@ -403,34 +449,48 @@ object Assistant {
 
         // Primero se componen las imágenes de una en una (es rápido y evita picos de memoria).
         progress("Preparando ${list.size} imagen(es)…")
-        val ready = ArrayList<Triple<Frame, Pending, ByteArray>>()
+        // Si el envío exacto está activado en un cuadro se lee de lo guardado, no de la copia que
+        // traiga la pantalla: puede haberse desactivado solo en el envío anterior.
+        val stored = Store.load(ctx).frames.associateBy { it.id }
+        val ready = ArrayList<Composed>()
         for (pair in list) {
             val frame = pair.first
             val p = pair.second
-            val jpeg = withContext(Dispatchers.Default) {
+            val composed = withContext(Dispatchers.Default) {
                 // Una imagen ya preparada para este panel viaja tal cual: ni se reescala ni se le
                 // aplica el ajuste de imagen, que es lo que le haría perder la tinta pura.
                 val whole = p.split == null && p.zoom <= 1.001f
                 val prepared = Ink.isPrepared(p.file)
                 val direct = if (prepared && whole && Ink.exactFor(p.file, frame.targetWidth, frame.targetHeight)) {
-                    Ink.transport(p.file)
+                    val known = stored[frame.id]
+                    exact(if (known != null) frame.copy(raw = known.raw, rawFlip = known.rawFlip) else frame, p.file)
                 } else {
                     null
                 }
                 // Una de las anteriores de este cuadro ya es exactamente lo que se le envió: se reenvía
                 // el mismo fichero, sin componerla ni aplicarle el ajuste por segunda vez.
-                val size = if (whole && direct == null && fromHistory(p.file)) Renderer.bounds(p.file) else null
+                val size = if (whole && direct == null && fromHistory(p.file) && !Ink.isPng(p.file)) Renderer.bounds(p.file) else null
                 val past = size != null && size.first == frame.targetWidth && size.second == frame.targetHeight
                 if (direct != null) {
-                    Store.log(
-                        ctx,
-                        "${frame.name}: imagen preparada para tinta; se envía tal cual " +
-                            "(JPEG de calidad ${direct.second}, ${direct.first.size / 1024} KB)",
-                    )
-                    direct.first
+                    val bare = direct.raw
+                    if (bare != null) {
+                        Store.log(
+                            ctx,
+                            "${frame.name}: imagen preparada para tinta; se envía tal cual, punto por punto " +
+                                "(${bare.size / 1024} KB en bruto)",
+                        )
+                    } else {
+                        Store.log(
+                            ctx,
+                            "${frame.name}: imagen preparada para tinta; se envía sin reescalar ni ajustar " +
+                                "(JPEG de calidad ${direct.quality}, ${direct.jpeg.size / 1024} KB)",
+                        )
+                    }
+                    // Entre las anteriores del cuadro queda el original, sin pérdida.
+                    Composed(frame, p, direct.jpeg, bare, p.file.readBytes())
                 } else if (past) {
                     Store.log(ctx, "${frame.name}: imagen ya compuesta en un envío anterior; se reenvía tal cual")
-                    p.file.readBytes()
+                    Composed(frame, p, p.file.readBytes())
                 } else {
                     if (Ink.marked(p.file)) {
                         Store.log(
@@ -445,27 +505,28 @@ object Assistant {
                     } else {
                         val bytes = Renderer.toJpeg(bitmap)
                         bitmap.recycle()
-                        bytes
+                        Composed(frame, p, bytes)
                     }
                 }
             }
-            if (jpeg != null) ready.add(Triple(frame, p, jpeg))
+            if (composed != null) ready.add(composed)
         }
 
         // Después, a los cuadros: se despiertan todos y, cuando están listos, la imagen sale hacia
         // todos a la vez para que repinten juntos (lo hace Pusher.sendAll).
         val active = Collections.synchronizedSet(HashSet<String>())
-        for (t in ready) active.add(t.first.id)
+        for (t in ready) active.add(t.frame.id)
         onFrames(HashSet(active))
         progress(
             if (ready.size > 1) {
                 "Despertando ${ready.size} cuadros… (si están dormidos puede tardar un minuto)"
             } else {
-                "Enviando a ${ready.firstOrNull()?.first?.name ?: "el cuadro"}… (si está dormido puede tardar un minuto)"
+                "Enviando a ${ready.firstOrNull()?.frame?.name ?: "el cuadro"}… (si está dormido puede tardar un minuto)"
             },
         )
         val sync = Store.load(ctx).syncRepaint
-        val outcomes = Pusher.sendAll(ctx, ready.map { Delivery(it.first, it.third) }, sync, progress) { frameId, _ ->
+        val deliveries = ready.map { Delivery(it.frame, it.jpeg, true, it.raw, it.keep) }
+        val outcomes = Pusher.sendAll(ctx, deliveries, sync, progress) { frameId, _ ->
             active.remove(frameId)
             onFrames(HashSet(active))
         }
@@ -473,15 +534,15 @@ object Assistant {
         val sent = ArrayList<String>()
         val reasons = ArrayList<String>()
         for (t in ready) {
-            val outcome = outcomes[t.first.id]
+            val outcome = outcomes[t.frame.id]
             if (outcome != null && outcome.ok) {
-                sent.add(t.first.id)
+                sent.add(t.frame.id)
                 // Lo enviado también queda en la biblioteca (salvo escenas, historial y lo leído de los cuadros).
-                val path = t.second.file.path
-                val own = path.contains("/scenes/") || path.contains("/history/") || t.second.file.name.startsWith("dev_")
-                if (!own) Gallery.addCopy(ctx, t.second.file, t.second.item.label)
+                val path = t.pending.file.path
+                val own = path.contains("/scenes/") || path.contains("/history/") || t.pending.file.name.startsWith("dev_")
+                if (!own) Gallery.addCopy(ctx, t.pending.file, t.pending.item.label)
             } else if (outcome != null && outcome.why.isNotBlank()) {
-                reasons.add("${t.first.name}: ${outcome.why}")
+                reasons.add("${t.frame.name}: ${outcome.why}")
             }
         }
         val failed = list.size - sent.size
@@ -514,8 +575,12 @@ object Assistant {
                     val out = ArrayList<TrayItem>()
                     val listed = if (awake.contains(frame.id)) Pusher.listImages(ctx, frame) else null
                     if (!awake.contains(frame.id)) Store.log(ctx, "${frame.name}: no responde; no se pueden leer sus imágenes")
+                    // Fuera lo que puso esta misma app y lo que no es una imagen (los datos del envío exacto).
                     val entries = (listed ?: emptyList())
-                        .filter { !it.first.substringAfterLast('/').startsWith("cv_") }
+                        .filter {
+                            val name = it.first.substringAfterLast('/')
+                            !name.startsWith("cv_") && !name.endsWith(".bin")
+                        }
                         .sortedByDescending { it.second }
                         .take(24)
                     for (entry in entries) {
@@ -757,13 +822,74 @@ object Assistant {
         val deliveries = withContext(Dispatchers.IO) {
             cfg.ordered().mapNotNull { frame ->
                 val last = History.list(ctx, frame.id).firstOrNull()
-                if (last == null) null else Delivery(frame, last.readBytes(), false)
+                if (last == null) null else again(frame, last)
             }
         }
         if (deliveries.isEmpty()) return "Ningún cuadro tiene una imagen anterior enviada desde esta app."
         progress("Devolviendo a ${deliveries.size} cuadro(s) su imagen anterior…")
         val outcomes = Pusher.sendAll(ctx, deliveries, cfg.syncRepaint, progress)
         return summary("Imagen anterior repuesta", deliveries.map { it.frame }, outcomes)
+    }
+
+    /** Cuadros en los que existe el envío exacto: los de 28,5″ colgados en vertical. */
+    fun exactCapable(cfg: Config): List<Frame> = cfg.ordered().filter { Panel.rawFor(it.targetWidth, it.targetHeight) }
+
+    /**
+     * Prueba del envío exacto: manda a cada cuadro de 28,5″ una tarjeta con las seis tintas, punto
+     * por punto, sin recurrir al JPEG si no la admite. No activa nada: es el usuario quien dice
+     * después cómo se ve. Devuelve el mensaje y los ids de los cuadros que aceptaron la tarjeta.
+     */
+    suspend fun testExact(ctx: Context, progress: (String) -> Unit): Pair<String, List<String>> {
+        val cfg = Store.load(ctx)
+        val order = cfg.ordered()
+        val frames = exactCapable(cfg)
+        if (frames.isEmpty()) {
+            return Pair("El envío exacto solo existe para el panel de 28,5″ (2160 × 3060) y no hay ninguno dado de alta.", emptyList())
+        }
+        progress("Preparando la tarjeta de prueba…")
+        val deliveries = withContext(Dispatchers.Default) {
+            frames.mapNotNull { frame ->
+                val number = order.indexOfFirst { it.id == frame.id } + 1
+                val card = Panel.testCard(number, frame.name.ifBlank { "Cuadro $number" }, frame.targetWidth, frame.targetHeight)
+                val raw = Panel.pack(card, frame.rawFlip)
+                val jpeg = Renderer.toJpeg(card)
+                card.recycle()
+                if (raw == null) null else Delivery(frame, jpeg, false, raw, null, true)
+            }
+        }
+        progress("Despertando ${frames.size} cuadro(s) para la prueba… (si duermen, puede tardar un minuto)")
+        val outcomes = Pusher.sendAll(ctx, deliveries, cfg.syncRepaint, progress)
+        val ok = frames.filter { outcomes[it.id]?.ok == true }
+        Store.log(ctx, "Prueba de envío exacto: tarjeta enviada punto por punto a ${ok.size} de ${frames.size} cuadro(s)")
+        val message = if (ok.size == frames.size) {
+            "Tarjeta de prueba enviada punto por punto a ${ok.size} cuadro(s). Tardan en torno a medio minuto en repintar."
+        } else {
+            val reasons = frames.filter { outcomes[it.id]?.ok != true }.joinToString(". ") { f ->
+                val why = outcomes[f.id]?.why ?: ""
+                if (why.isBlank()) "${f.name}: no respondió" else "${f.name}: $why"
+            }
+            "Tarjeta de prueba enviada a ${ok.size} de ${frames.size}. $reasons. Mira ⚙ → Log para el detalle."
+        }
+        return Pair(message, ok.map { it.id })
+    }
+
+    /**
+     * Lo que el usuario dice tras la prueba (o al tocar el interruptor de un cuadro): activar o
+     * desactivar el envío exacto. Con turn, en vez de eso se le da media vuelta a la imagen, y
+     * queda sin activar hasta que se vuelva a probar.
+     */
+    fun setExact(ctx: Context, ids: List<String>, on: Boolean, turn: Boolean = false) {
+        if (ids.isEmpty()) return
+        for (id in ids) {
+            Store.updateFrame(ctx, id) { if (turn) it.copy(raw = false, rawFlip = !it.rawFlip) else it.copy(raw = on) }
+        }
+        val names = Store.load(ctx).frames.filter { ids.contains(it.id) }.joinToString(", ") { it.name }
+        val what = when {
+            turn -> "se gira media vuelta; pendiente de volver a probar"
+            on -> "activado"
+            else -> "desactivado"
+        }
+        Store.log(ctx, "Envío exacto en $names: $what")
     }
 
     /** Sustituye la imagen pendiente por una versión de más resolución hecha con el modelo de imagen. */

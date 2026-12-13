@@ -1049,7 +1049,8 @@ object Ink {
 
     private val analysed = ConcurrentHashMap<String, Boolean>()
 
-    private fun isPng(file: File): Boolean {
+    /** ¿Es un PNG? Se mira su cabecera, no su nombre. */
+    fun isPng(file: File): Boolean {
         return try {
             file.inputStream().use { input ->
                 val head = ByteArray(8)
@@ -1153,25 +1154,30 @@ object Ink {
     }
 
     /**
-     * Lo que viaja al cuadro de una imagen preparada. El cuadro solo admite JPEG, así que se
-     * codifica con la calidad máxima y sin ningún otro cambio: ni reescalado ni ajustes. Si sale
-     * demasiado grande para subirlo con seguridad, se baja la calidad lo mínimo. Devuelve los
-     * bytes y la calidad usada.
+     * Lo que viaja al cuadro de una imagen preparada cuando va como JPEG, que es lo único que
+     * admite su subida normal: calidad máxima, sin reescalar y sin ajustes. No es idéntico al
+     * original: el codificador del sistema guarda el color a media resolución, y el borde de lo
+     * rojo pierde nitidez (el negro y el blanco no cambian). Si sale demasiado grande para
+     * subirlo con seguridad, se baja la calidad lo mínimo. Devuelve los bytes y la calidad usada.
      */
+    fun transport(bitmap: Bitmap, maxBytes: Int = 4_000_000): Pair<ByteArray, Int> {
+        var best = Pair(jpeg(bitmap, 100), 100)
+        for (quality in intArrayOf(98, 96, 94)) {
+            if (best.first.size <= maxBytes) break
+            best = Pair(jpeg(bitmap, quality), quality)
+        }
+        return best
+    }
+
     fun transport(file: File, maxBytes: Int = 4_000_000): Pair<ByteArray, Int>? {
         val bitmap = try {
             BitmapFactory.decodeFile(file.path)
         } catch (e: Throwable) {
             null
         } ?: return null
-        var best: Pair<ByteArray, Int>? = null
-        for (quality in intArrayOf(100, 98, 96, 94)) {
-            val bytes = jpeg(bitmap, quality)
-            best = Pair(bytes, quality)
-            if (bytes.size <= maxBytes) break
-        }
+        val out = transport(bitmap, maxBytes)
         bitmap.recycle()
-        return best
+        return out
     }
 
     // ---------------------------------------------------------------- Identificar

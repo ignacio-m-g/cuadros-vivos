@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import app.cuadrosvivos.data.Frame
 import app.cuadrosvivos.data.Store
+import app.cuadrosvivos.engine.Panel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +33,15 @@ class Delivery(
     val jpeg: ByteArray,
     /** Guardarla entre las anteriores del cuadro. No, por ejemplo, para la tarjeta de identificar. */
     val record: Boolean = true,
+    /**
+     * La misma imagen ya en tintas del panel, punto por punto (véase engine/Panel). Si va, se
+     * intenta primero este envío exacto y el JPEG queda de reserva y para la miniatura.
+     */
+    val raw: ByteArray? = null,
+    /** Lo que se guarda entre las anteriores del cuadro, si no es el propio JPEG (el original sin pérdida). */
+    val keep: ByteArray? = null,
+    /** Solo el envío exacto: si el cuadro no lo admite, no se sustituye por el JPEG (para la prueba). */
+    val rawOnly: Boolean = false,
 )
 
 /** Cómo acabó un envío; "why" explica el fallo en pocas palabras (puede ir vacío). */
@@ -99,11 +109,18 @@ object Pusher {
         val path = info.optString("image")
         if (path.isBlank()) return
         val thumb = thumbFile(ctx, frame.id)
-        val ours = frame.lastFile.isNotBlank() && path.endsWith("/" + frame.lastFile)
+        // Un envío en bruto no queda entre las imágenes del cuadro: mientras siga diciendo que
+        // muestra lo mismo que antes de ese envío, lo que hay en pantalla es lo nuestro.
+        val ours = if (frame.rawShown) {
+            path == frame.rawOver || path.endsWith(Panel.RAW_FILE)
+        } else {
+            frame.lastFile.isNotBlank() && path.endsWith("/" + frame.lastFile)
+        }
         if (ours && thumb.exists()) return
         val bytes = FrameClient(frame.ip).fetchImage(path)
         if (bytes != null) {
             thumb.writeBytes(bytes)
+            if (frame.rawShown) Store.updateFrame(ctx, frame.id) { it.copy(rawShown = false, rawOver = "") }
         } else if (!ours && thumb.exists()) {
             // El cuadro muestra otra cosa y no se puede descargar: mejor sin miniatura que una falsa.
             thumb.delete()
@@ -330,6 +347,32 @@ object Pusher {
         return Outcome(false, if (gone) "dejó de contestar a mitad del envío" else "no aceptó la imagen")
     }
 
+    /**
+     * El envío exacto: los puntos ya en tintas del panel, que el cuadro pinta sin más. Un solo
+     * intento; si no sale, quien llama decide si la imagen va entonces como JPEG. Si el cuadro
+     * contesta que no lo admite, se le desactiva para no insistir en cada envío.
+     */
+    private suspend fun putRaw(ctx: Context, frame: Frame, client: FrameClient, raw: ByteArray): Outcome {
+        val kb = raw.size / 1024
+        val began = now()
+        val ok = abortable(client) { client.dataUpload(raw, Panel.RAW_FILE) }
+        val secs = (now() - began) / 1000L
+        if (ok) {
+            val reply = client.lastReply
+            val odd = if (reply.isNotBlank() && !reply.replace(" ", "").contains("\"status\":100")) "; respuesta del cuadro: $reply" else ""
+            Store.log(ctx, "${frame.name}: imagen enviada punto por punto, en bruto ($kb KB en $secs s$odd)")
+            return Outcome(true, "")
+        }
+        val why = client.lastError
+        if (client.lastStatus in 400..599) {
+            Store.updateFrame(ctx, frame.id) { it.copy(raw = false) }
+            Store.log(ctx, "${frame.name}: no admite el envío exacto ($why); queda desactivado en este cuadro")
+            return Outcome(false, "no admite el envío exacto")
+        }
+        Store.log(ctx, "${frame.name}: fallo en el envío exacto ($kb KB, a los $secs s): $why")
+        return Outcome(false, "falló el envío exacto")
+    }
+
     /** Lo máximo que este cuadro puede esperar a los demás sin arriesgarse a dormirse por inactividad. */
     private fun syncWait(info: JSONObject): Long {
         val idle = info.optInt("max_idle", 0)
@@ -376,14 +419,35 @@ object Pusher {
             // Si se agotó su espera, él y los que ya estén listos salen juntos; el resto, al llegar.
             gate.complete(Unit)
         }
+        val raw = delivery.raw
+        var exact = false
+        if (raw != null) {
+            say("Enviando la imagen a ${frame.name}, punto por punto…")
+            val tried = putRaw(ctx, frame, client, raw)
+            if (tried.ok) {
+                exact = true
+            } else if (delivery.rawOnly) {
+                return tried
+            } else {
+                Store.log(ctx, "${frame.name}: la imagen va como JPEG")
+            }
+        }
+        if (exact) {
+            // El cuadro pinta estos datos directamente y no los guarda entre sus imágenes: no hay
+            // fichero nuevo que apuntar ni anterior que borrar. Se anota qué decía mostrar antes.
+            Store.updateFrame(ctx, frame.id) { it.copy(rawShown = true, rawOver = info.optString("image")) }
+            thumbFile(ctx, frame.id).writeBytes(delivery.jpeg)
+            if (delivery.record) History.add(ctx, frame.id, delivery.keep ?: delivery.jpeg)
+            return Outcome(true, "")
+        }
         say("Enviando la imagen a ${frame.name}…")
         val filename = "cv_${System.currentTimeMillis() / 1000L}.jpg"
         val outcome = put(ctx, frame, client, delivery.jpeg, filename, true, FrameClient.GALLERY, false)
         if (outcome.ok) {
             val previous = Store.load(ctx).frames.firstOrNull { it.id == frame.id }?.lastFile ?: ""
-            Store.updateFrame(ctx, frame.id) { it.copy(lastFile = filename) }
+            Store.updateFrame(ctx, frame.id) { it.copy(lastFile = filename, rawShown = false, rawOver = "") }
             thumbFile(ctx, frame.id).writeBytes(delivery.jpeg)
-            if (delivery.record) History.add(ctx, frame.id, delivery.jpeg)
+            if (delivery.record) History.add(ctx, frame.id, delivery.keep ?: delivery.jpeg)
             if (previous.isNotBlank() && previous != filename) client.delete(previous)
         }
         return outcome

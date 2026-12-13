@@ -20,6 +20,17 @@ data class Frame(
     val model: String = "",
     /** Lleva paspartú: marco blanco de cartón alrededor de la imagen. */
     val mat: Boolean = false,
+    /**
+     * Envío exacto: lo ya preparado para tinta viaja al panel punto por punto (en bruto), sin
+     * JPEG y sin que el cuadro vuelva a tramarlo. Solo en el panel de 28,5″ y una vez comprobado.
+     */
+    val raw: Boolean = false,
+    /** El envío exacto sale girado media vuelta (según cómo cuelgue el cuadro). */
+    val rawFlip: Boolean = false,
+    /** Lo último que se le envió fue en bruto: el cuadro no lo guarda entre sus imágenes. */
+    val rawShown: Boolean = false,
+    /** Imagen que el cuadro decía mostrar justo antes de ese envío en bruto. */
+    val rawOver: String = "",
 ) {
     val targetWidth: Int get() = if (width > 0) width else DEFAULT_WIDTH
     val targetHeight: Int get() = if (height > 0) height else DEFAULT_HEIGHT
@@ -52,6 +63,10 @@ data class Frame(
         o.put("lastFile", lastFile)
         o.put("model", model)
         o.put("mat", mat)
+        o.put("raw", raw)
+        o.put("rawFlip", rawFlip)
+        o.put("rawShown", rawShown)
+        o.put("rawOver", rawOver)
         return o
     }
 
@@ -68,6 +83,10 @@ data class Frame(
                 lastFile = o.optString("lastFile"),
                 model = o.optString("model"),
                 mat = o.optBoolean("mat", false),
+                raw = o.optBoolean("raw", false),
+                rawFlip = o.optBoolean("rawFlip", false),
+                rawShown = o.optBoolean("rawShown", false),
+                rawOver = o.optString("rawOver"),
             )
         }
     }

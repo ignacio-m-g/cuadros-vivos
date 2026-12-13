@@ -556,6 +556,8 @@ fun RoomsTab(ctx: Context, config: Config, change: ((Config) -> Config) -> Unit,
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var identified by remember { mutableStateOf(false) }
+    // Cuadros que acaban de recibir la tarjeta de prueba del envío exacto y esperan veredicto.
+    var tested by remember { mutableStateOf<List<String>>(emptyList()) }
     var naming by remember { mutableStateOf<Naming?>(null) }
     var asking by remember { mutableStateOf<Asking?>(null) }
     var placing by remember { mutableStateOf<Frame?>(null) }
@@ -611,6 +613,30 @@ fun RoomsTab(ctx: Context, config: Config, change: ((Config) -> Config) -> Unit,
             if (status.isNotBlank()) status else "Identificar envía a cada cuadro un número grande y su nombre, para reconocerlo en la pared.",
             style = MaterialTheme.typography.bodySmall,
         )
+        // El envío exacto solo existe en el panel de 28,5″ y hay que comprobarlo una vez en cada cuadro.
+        val capable = Assistant.exactCapable(config)
+        if (capable.isNotEmpty()) {
+            val active = capable.filter { it.raw }
+            Text(
+                "Envío exacto (cuadros de 28,5″): lo preparado para tinta llega al panel punto por punto, sin pasar por JPEG. " +
+                    if (active.isEmpty()) {
+                        "Está sin activar: pruébalo una vez y di cómo se ve."
+                    } else {
+                        "Activado en ${active.joinToString(", ") { it.name.ifBlank { "Cuadro" } }}."
+                    },
+                style = MaterialTheme.typography.bodySmall,
+            )
+            OutlinedButton(enabled = !busy, onClick = {
+                runTask {
+                    val result = Assistant.testExact(ctx) { status = it }
+                    if (result.second.isNotEmpty()) {
+                        tested = result.second
+                        identified = true
+                    }
+                    result.first
+                }
+            }) { Text("Probar envío exacto") }
+        }
 
         val order = config.ordered()
         for (room in config.rooms) {
@@ -692,6 +718,43 @@ fun RoomsTab(ctx: Context, config: Config, change: ((Config) -> Config) -> Unit,
         }) { Text("+ Nueva habitación") }
     }
 
+    val judged = tested
+    if (judged.isNotEmpty() && !busy) {
+        val names = config.frames.filter { judged.contains(it.id) }.joinToString(" y ") { it.name.ifBlank { "Cuadro" } }
+        AlertDialog(
+            onDismissRequest = { tested = emptyList() },
+            title = { Text("¿Cómo se ve la tarjeta de prueba?") },
+            text = {
+                Text(
+                    "Espera a que repinte $names (medio minuto). Debe verse el fondo blanco, una franja roja arriba, " +
+                        "seis recuadros del color que dice su nombre y tres grises sin puntos de color.",
+                )
+            },
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End) {
+                    TextButton(onClick = {
+                        Assistant.setExact(ctx, judged, true)
+                        tested = emptyList()
+                        status = "Envío exacto activado: lo preparado para tinta irá a esos cuadros punto por punto."
+                        reload()
+                    }) { Text("Se ve bien: activar") }
+                    TextButton(onClick = {
+                        Assistant.setExact(ctx, judged, false, true)
+                        tested = emptyList()
+                        status = "Girada media vuelta. Pulsa otra vez «Probar envío exacto» para comprobarla."
+                        reload()
+                    }) { Text("Sale cabeza abajo") }
+                    TextButton(onClick = {
+                        Assistant.setExact(ctx, judged, false)
+                        tested = emptyList()
+                        status = "Envío exacto sin activar: lo preparado seguirá yendo como JPEG."
+                        reload()
+                    }) { Text("No se ve bien") }
+                }
+            },
+        )
+    }
+
     val name = naming
     if (name != null) {
         var text by remember(name) { mutableStateOf(name.initial) }
@@ -761,6 +824,7 @@ private fun physical(frame: Frame): String {
     parts.add(if (frame.vertical) "vertical" else "apaisado")
     if (frame.modelLabel.isNotBlank()) parts.add(frame.modelLabel)
     if (frame.mat) parts.add("con paspartú")
+    if (frame.raw) parts.add("envío exacto")
     return parts.joinToString(" · ")
 }
 
