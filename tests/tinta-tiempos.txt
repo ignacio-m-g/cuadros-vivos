@@ -1,0 +1,1 @@
+Preparar la pintura de ejemplo a 2160x3060: 759 ms en el emulador
