@@ -432,10 +432,10 @@ fun PrepDialog(
                 }
 
                 // Los controles ocupan lo justo para verse todos en un móvil alto; en uno bajo se desplazan.
-                val controlsMax = max(300, (LocalConfiguration.current.screenHeightDp * 0.38f).roundToInt()).dp
+                val controlsMax = max(300, (LocalConfiguration.current.screenHeightDp * 0.39f).roundToInt()).dp
                 Column(
                     Modifier.heightIn(max = controlsMax).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Row(
                         Modifier.horizontalScroll(rememberScrollState()),
