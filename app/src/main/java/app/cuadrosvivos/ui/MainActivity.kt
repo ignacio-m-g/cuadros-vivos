@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -129,6 +130,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -145,12 +147,14 @@ import app.cuadrosvivos.ai.TrayItem
 import app.cuadrosvivos.data.Config
 import app.cuadrosvivos.data.Frame
 import app.cuadrosvivos.data.Gallery
+import app.cuadrosvivos.data.Layout
 import app.cuadrosvivos.data.Scene
 import app.cuadrosvivos.data.SceneEntry
 import app.cuadrosvivos.data.Schedule
 import app.cuadrosvivos.data.Schedules
 import app.cuadrosvivos.data.Scenes
 import app.cuadrosvivos.data.Store
+import app.cuadrosvivos.engine.Ink
 import app.cuadrosvivos.engine.Look
 import app.cuadrosvivos.engine.Looks
 import app.cuadrosvivos.engine.Renderer
@@ -216,8 +220,10 @@ class MainActivity : ComponentActivity() {
                         continue
                     }
                     added++
+                    // Un PNG ya preparado para tinta fuera de la app se reconoce y se tratará como tal.
+                    Ink.adopt(file)
                     if (first == null) {
-                        first = TrayItem(id = file.path, thumb = file, full = file, candidate = null, label = "Compartida")
+                        first = TrayItem(id = file.path, thumb = Ink.shown(file), full = file, candidate = null, label = "Compartida")
                     }
                 } catch (e: Exception) {
                     Store.log(ctx, "No se pudo recibir una imagen compartida: ${e.message}")
@@ -280,12 +286,15 @@ object Wall {
     var incoming by mutableStateOf<TrayItem?>(null)
 }
 
+/** Una obra que se está preparando para tinta: su ficha, su fichero ya descargado y el cuadro de partida. */
+class PrepTarget(val item: TrayItem, val file: File, val frame: Frame)
+
 @Composable
 fun Root() {
     val ctx = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
     var config by remember { mutableStateOf(Store.load(ctx)) }
-    var showSettings by remember { mutableStateOf(Wall.demo == "settings") }
+    var showSettings by remember { mutableStateOf(Wall.demo == "settings" || Wall.demo == "rooms") }
 
     val change: ((Config) -> Config) -> Unit = { transform ->
         config = Store.update(ctx, transform)
@@ -319,8 +328,8 @@ fun SettingsScreen(
     reload: () -> Unit,
     onBack: () -> Unit,
 ) {
-    var tab by remember { mutableIntStateOf(if (config.frames.isEmpty()) 0 else 1) }
-    val titles = listOf("Cuadros", "Ajustes", "Log")
+    var tab by remember { mutableIntStateOf(if (config.frames.isEmpty()) 0 else if (Wall.demo == "rooms") 1 else 2) }
+    val titles = listOf("Cuadros", "Casa", "Ajustes", "Log")
     Scaffold { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -334,7 +343,8 @@ fun SettingsScreen(
             }
             when (tab) {
                 0 -> FramesTab(ctx, config, change, reload)
-                1 -> SettingsTab(config, change)
+                1 -> RoomsTab(ctx, config, change, reload)
+                2 -> SettingsTab(config, change)
                 else -> LogTab(ctx)
             }
         }
@@ -366,6 +376,7 @@ fun WallScreen(
     var schedules by remember { mutableStateOf(Schedules.load(ctx)) }
     var sheetFrameId by remember { mutableStateOf<String?>(null) }
     var scheduleScene by remember { mutableStateOf<Scene?>(null) }
+    var prep by remember { mutableStateOf<PrepTarget?>(null) }
 
     // Imágenes llegadas desde otra app: refrescar la biblioteca y abrir la ficha de la primera.
     val incoming = Wall.incoming
@@ -382,6 +393,14 @@ fun WallScreen(
         when (Wall.demo) {
             "sheet" -> sheetFrameId = target
             "adjust", "split" -> adjustFrameId = target
+            "prep" -> {
+                val sample = gallery.firstOrNull { it.label.startsWith(Demo.INK_LABEL) }
+                val frame = config.frames.firstOrNull { it.id == target }
+                if (sample != null && frame != null) {
+                    val item = TrayItem(id = sample.file.path, thumb = sample.file, full = sample.file, candidate = null, label = sample.label)
+                    prep = PrepTarget(item, sample.file, frame)
+                }
+            }
         }
     }
 
@@ -448,8 +467,16 @@ fun WallScreen(
             } else {
                 val ready = item.copy(full = file)
                 Wall.results = Wall.results.map { if (it.id == ready.id) ready else it }
-                Wall.pending = Wall.pending + Pair(frame.id, Pending(ready, file, item.cx, item.cy, 1f))
-                Wall.status = "Pendiente en ${frame.name}. Toca el cuadro para ajustar el encuadre y pulsa Enviar."
+                Wall.pending = Wall.pending + Pair(frame.id, Assistant.pendingOf(ready, file))
+                val made = if (Ink.marked(file)) Renderer.bounds(file) else null
+                Wall.status = if (made == null) {
+                    "Pendiente en ${frame.name}. Toca el cuadro para ajustar el encuadre y pulsa Enviar."
+                } else if (made.first == frame.targetWidth && made.second == frame.targetHeight) {
+                    "Pendiente en ${frame.name}. Está preparada para tinta: se enviará tal cual. Pulsa Enviar."
+                } else {
+                    "Pendiente en ${frame.name}, pero se preparó para un panel de ${made.first}x${made.second}: aquí se " +
+                        "reescalará y perderá la tinta pura. Mejor prepárala de nuevo para este cuadro."
+                }
             }
         }
     }
@@ -657,37 +684,83 @@ fun WallScreen(
                             )
                             .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 18.dp, vertical = 18.dp),
-                        horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally),
+                        horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.Bottom,
                     ) {
-                        val tallest = max(1, config.frames.maxOfOrNull { it.targetHeight } ?: 1)
+                        // Los cuadros salen en el orden de la casa: habitación a habitación y, en cada
+                        // pared, de izquierda a derecha. Los de un mismo grupo van más juntos.
+                        val order = config.ordered()
+                        val tallest = max(1, order.maxOfOrNull { it.targetHeight } ?: 1)
+                        val gapAfter = FloatArray(order.size)
+                        val clusters = ArrayList<ArrayList<Int>>()
+                        for (i in order.indices) {
+                            val here = order[i].id
+                            val before = if (i > 0) order[i - 1].id else null
+                            if (before == null || config.wallOf(before)?.id != config.wallOf(here)?.id) clusters.add(ArrayList())
+                            clusters[clusters.size - 1].add(i)
+                            if (i < order.size - 1) {
+                                val next = order[i + 1].id
+                                val group = config.groupOf(here)
+                                gapAfter[i] = when {
+                                    group != null && group.frames.contains(next) -> 8f
+                                    config.wallOf(here)?.id == config.wallOf(next)?.id -> 18f
+                                    else -> 30f
+                                }
+                            }
+                        }
                         // Se reduce la escala hasta que todos los cuadros caben a lo ancho sin desplazar.
-                        val gaps = 18f * max(0, config.frames.size - 1)
-                        val available = LocalConfiguration.current.screenWidthDp - 24f - 36f - gaps
+                        val available = LocalConfiguration.current.screenWidthDp - 24f - 36f - gapAfter.sum()
                         var wallScale = 1f
                         for (pass in 0 until 4) {
                             var needed = 0f
-                            for (f in config.frames) {
+                            for (f in order) {
                                 val h = (170f * f.targetHeight / tallest.toFloat()).coerceAtLeast(84f) * wallScale
                                 needed += max(h * f.targetWidth / f.targetHeight.toFloat(), 76f)
                             }
                             if (needed > available && needed > 0f) wallScale *= available / needed
                         }
-                        for (frame in config.frames) {
-                            val relative = frame.targetHeight / tallest.toFloat()
-                            val tileHeight = ((170f * relative).coerceAtLeast(84f) * wallScale).dp
-                            val hovered = dragItem != null && frameBounds[frame.id]?.contains(dragPos) == true
-                            FrameTile(
-                                ctx = ctx,
-                                frame = frame,
-                                tileHeight = tileHeight,
-                                pending = Wall.pending[frame.id],
-                                highlighted = hovered,
-                                active = Wall.activeFrames.contains(frame.id),
-                                tick = Wall.tick,
-                                onBounds = { frameBounds[frame.id] = it },
-                                onTap = { sheetFrameId = frame.id },
-                            )
+                        clusters.forEachIndexed { clusterIndex, members ->
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                val caption = wallCaption(config, members.map { order[it].id })
+                                if (caption.isNotBlank()) {
+                                    var room = 0f
+                                    for (i in members) {
+                                        val f = order[i]
+                                        val h = (170f * f.targetHeight / tallest.toFloat()).coerceAtLeast(84f) * wallScale
+                                        room += max(h * f.targetWidth / f.targetHeight.toFloat(), 76f)
+                                        if (i != members[members.size - 1]) room += gapAfter[i]
+                                    }
+                                    Text(
+                                        caption,
+                                        modifier = Modifier.widthIn(max = room.dp).padding(bottom = 8.dp),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.Bottom) {
+                                    for (i in members) {
+                                        val frame = order[i]
+                                        val relative = frame.targetHeight / tallest.toFloat()
+                                        val tileHeight = ((170f * relative).coerceAtLeast(84f) * wallScale).dp
+                                        val hovered = dragItem != null && frameBounds[frame.id]?.contains(dragPos) == true
+                                        FrameTile(
+                                            ctx = ctx,
+                                            frame = frame,
+                                            tileHeight = tileHeight,
+                                            pending = Wall.pending[frame.id],
+                                            highlighted = hovered,
+                                            active = Wall.activeFrames.contains(frame.id),
+                                            tick = Wall.tick,
+                                            onBounds = { frameBounds[frame.id] = it },
+                                            onTap = { sheetFrameId = frame.id },
+                                        )
+                                        if (i != members[members.size - 1]) Spacer(Modifier.width(gapAfter[i].dp))
+                                    }
+                                }
+                            }
+                            if (clusterIndex < clusters.size - 1) Spacer(Modifier.width(30.dp))
                         }
                     }
                     SetupCard(config, onSettings)
@@ -852,7 +925,7 @@ fun WallScreen(
                             }
                             TrayGrid(
                                 shown.map { g ->
-                                    TrayItem(id = g.file.path, thumb = g.file, full = g.file, candidate = null, label = g.label)
+                                    TrayItem(id = g.file.path, thumb = Ink.shown(g.file), full = g.file, candidate = null, label = g.label)
                                 },
                                 if (libQuery.isBlank()) "Aquí quedan las imágenes generadas y las que envíes a un cuadro." else "Nada coincide con esa búsqueda.",
                                 used, selected, onLibraryTap, onDragStart, onDrag, onDragEnd,
@@ -862,6 +935,7 @@ fun WallScreen(
                             scenes = scenes,
                             schedules = schedules,
                             busy = Wall.busy,
+                            caption = { scene -> config.scopeLabel(scene.roomId, scene.groupId) },
                             onApply = applyScene,
                             onSchedule = { scene -> scheduleScene = scene },
                             onLoad = { scene ->
@@ -945,7 +1019,25 @@ fun WallScreen(
         val pair = Assistant.splitPair(config, emptyList())
         ItemDialog(
             item = opened,
-            frames = config.frames,
+            frames = config.ordered(),
+            prepared = openedFile != null && Ink.marked(openedFile),
+            onPrepare = {
+                openItem = null
+                val first = config.groups.firstOrNull { it.joint }?.let { config.framesOf(it).firstOrNull() } ?: config.ordered().firstOrNull()
+                if (first != null) {
+                    launchTask {
+                        Wall.status = "Abriendo la imagen para prepararla…"
+                        val file = Assistant.ensureFull(ctx, opened, first)
+                        if (file == null) {
+                            Wall.error = true
+                            Wall.status = "No se pudo descargar esa imagen; prueba con otra."
+                        } else {
+                            Wall.status = ""
+                            prep = PrepTarget(opened.copy(full = file), file, first)
+                        }
+                    }
+                }
+            },
             splitLabel = if (pair != null) "${pair.first.name.ifBlank { "cuadro" }} y ${pair.second.name.ifBlank { "cuadro" }}" else null,
             onSplit = { withGap ->
                 openItem = null
@@ -978,6 +1070,34 @@ fun WallScreen(
                 openItem = null
             },
             onClose = { openItem = null },
+        )
+    }
+
+    val preparing = prep
+    if (preparing != null) {
+        PrepDialog(
+            ctx = ctx,
+            config = config,
+            item = preparing.item,
+            file = preparing.file,
+            initialFrame = preparing.frame,
+            onDone = { frame, made, spec ->
+                prep = null
+                val file = made.full
+                if (file != null) {
+                    Wall.pending = Wall.pending + Pair(frame.id, Assistant.pendingOf(made, file))
+                    Wall.error = false
+                    Wall.status = "Preparada para tinta y pendiente en ${frame.name}: se enviará tal cual. Pulsa Enviar."
+                }
+                // La paleta elegida queda como la del grupo: de ella parte la obra del cuadro de al lado.
+                val group = config.groupOf(frame.id)
+                if (group != null && group.mode != spec.mode) {
+                    Store.update(ctx) { Layout.setGroup(it, group.id) { g -> g.copy(mode = spec.mode) } }
+                }
+                gallery = Gallery.list(ctx)
+                reload()
+            },
+            onClose = { prep = null },
         )
     }
 
@@ -1031,6 +1151,13 @@ fun WallScreen(
                 sheetFrameId = null
             },
             onRemove = { Wall.pending = Wall.pending - sheetFrame.id },
+            onPrepare = {
+                val current = Wall.pending[sheetFrame.id]
+                if (current != null) {
+                    sheetFrameId = null
+                    prep = PrepTarget(current.item, current.file, sheetFrame)
+                }
+            },
             onSendNow = {
                 sheetFrameId = null
                 sendOne(sheetFrame)
@@ -1115,16 +1242,30 @@ fun WallScreen(
 
     if (askSceneName) {
         var name by remember { mutableStateOf("") }
+        // Una escena cuyos cuadros son todos de una habitación (o de un grupo) queda ligada a ella.
+        val reach = config.scopeOf(Wall.pending.keys)
+        val reachLabel = config.scopeLabel(reach.first, reach.second)
         AlertDialog(
             onDismissRequest = { askSceneName = false },
             title = { Text("Guardar escena") },
             text = {
-                OutlinedTextField(name, { name = it }, label = { Text("Nombre (p. ej. Navidad)") }, singleLine = true)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(name, { name = it }, label = { Text("Nombre (p. ej. Navidad)") }, singleLine = true)
+                    if (reachLabel.isNotBlank()) {
+                        Text(
+                            "Escena de $reachLabel: cada imagen irá al cuadro que ocupe su puesto, de izquierda a derecha.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
             },
             confirmButton = {
                 TextButton(enabled = name.isNotBlank(), onClick = {
-                    val entries = Wall.pending.map { SceneEntry(it.key, it.value.file, it.value.cx, it.value.cy, it.value.zoom) }
-                    Scenes.save(ctx, name.trim(), entries)
+                    val places = config.framesOfScope(reach.first, reach.second).map { it.id }
+                    val entries = Wall.pending.map {
+                        SceneEntry(it.key, it.value.file, it.value.cx, it.value.cy, it.value.zoom, places.indexOf(it.key))
+                    }
+                    Scenes.save(ctx, name.trim(), entries, reach.first, reach.second)
                     scenes = Scenes.list(ctx)
                     Wall.status = "Escena «${name.trim()}» guardada."
                     askSceneName = false
@@ -1218,7 +1359,7 @@ fun FrameTile(
                 .clickable { onTap() },
         ) {
             if (pending != null) {
-                val bitmap = remember(pending.file.path) { Renderer.preview(pending.file, 700)?.asImageBitmap() }
+                val bitmap = remember(pending.file.path) { Renderer.preview(Ink.shown(pending.file), 700)?.asImageBitmap() }
                 if (bitmap != null) CropCanvas(bitmap, pending.cx, pending.cy, pending.zoom, Modifier.fillMaxSize(), pending.look)
             } else {
                 val thumb = Pusher.thumbFile(ctx, frame.id)
@@ -1378,6 +1519,7 @@ fun SceneList(
     scenes: List<Scene>,
     schedules: List<Schedule>,
     busy: Boolean,
+    caption: (Scene) -> String,
     onApply: (Scene) -> Unit,
     onLoad: (Scene) -> Unit,
     onSchedule: (Scene) -> Unit,
@@ -1398,7 +1540,7 @@ fun SceneList(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         for (entry in scene.entries.take(4)) {
-                            val bitmap = remember(entry.file.path) { Renderer.preview(entry.file, 200)?.asImageBitmap() }
+                            val bitmap = remember(entry.file.path) { Renderer.preview(Ink.shown(entry.file), 200)?.asImageBitmap() }
                             if (bitmap != null) {
                                 Image(
                                     bitmap = bitmap,
@@ -1411,8 +1553,11 @@ fun SceneList(
                         Column(Modifier.weight(1f).padding(start = 6.dp)) {
                             Text(scene.name, style = MaterialTheme.typography.titleMedium)
                             val schedule = schedules.firstOrNull { it.sceneId == scene.id }
+                            // Si es de una habitación o de un grupo, se dice: se aplica por posición.
+                            val where = caption(scene)
+                            val place = if (where.isBlank()) "" else "$where · "
                             Text(
-                                if (schedule != null) "Programada · ${schedule.label}" else "${scene.entries.size} cuadro(s) · sin programar",
+                                place + if (schedule != null) "Programada · ${schedule.label}" else "${scene.entries.size} cuadro(s) · sin programar",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1439,6 +1584,8 @@ fun SceneList(
 fun ItemDialog(
     item: TrayItem,
     frames: List<Frame>,
+    prepared: Boolean,
+    onPrepare: () -> Unit,
     splitLabel: String?,
     onSplit: (Boolean) -> Unit,
     canDelete: Boolean,
@@ -1463,9 +1610,21 @@ fun ItemDialog(
                     )
                 }
                 if (item.label.isNotBlank()) Text(item.label, style = MaterialTheme.typography.bodySmall)
+                if (prepared) {
+                    Text(
+                        "Preparada para tinta: al cuadro de su tamaño se le envía tal cual, sin retoques.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 for (frame in frames) {
                     OutlinedButton(onClick = { onAssign(frame) }, modifier = Modifier.fillMaxWidth()) {
                         Text("Poner en ${frame.name.ifBlank { "cuadro" }}")
+                    }
+                }
+                if (!prepared && frames.isNotEmpty()) {
+                    Button(onClick = onPrepare, modifier = Modifier.fillMaxWidth()) {
+                        Text("Preparar para tinta…")
                     }
                 }
                 if (splitLabel != null) {
@@ -1499,7 +1658,8 @@ fun AdjustDialog(
     onUpscale: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val bitmap = remember(pending.file.path) { Renderer.preview(pending.file, 1400)?.asImageBitmap() }
+    val prepared = remember(pending.file.path) { Ink.marked(pending.file) }
+    val bitmap = remember(pending.file.path) { Renderer.preview(Ink.shown(pending.file), 1400)?.asImageBitmap() }
     val dims = remember(pending.file.path) { Renderer.bounds(pending.file) }
     var cx by remember { mutableFloatStateOf(pending.cx) }
     var cy by remember { mutableFloatStateOf(pending.cy) }
@@ -1519,7 +1679,18 @@ fun AdjustDialog(
                     "Arrastra para mover y pellizca para ampliar. Lo que ves es lo que saldrá.",
                     style = MaterialTheme.typography.bodySmall,
                 )
-                if (dims != null) {
+                if (prepared) {
+                    val exact = dims != null && dims.first == frame.targetWidth && dims.second == frame.targetHeight
+                    Text(
+                        if (exact) {
+                            "Imagen preparada para tinta: se envía tal cual. Si la amplías o la mueves, se recompone y puede perder la tinta pura."
+                        } else {
+                            "Imagen preparada para tinta, pero para otro tamaño de panel: aquí se reescalará. Mejor prepárala de nuevo para este cuadro."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                } else if (dims != null) {
                     val short = dims.first < frame.targetWidth * 0.8f || dims.second < frame.targetHeight * 0.8f
                     val advice = if (short) " Se queda corta: «Mejorar con IA» la redibuja a más resolución (tiene coste)." else ""
                     Text(
@@ -1557,7 +1728,7 @@ fun AdjustDialog(
                         Text("No se puede previsualizar esta imagen.")
                     }
                 }
-                LookSliders(look) { look = it }
+                if (!prepared) LookSliders(look) { look = it }
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1571,11 +1742,13 @@ fun AdjustDialog(
                         cy = pending.item.cy
                         zoom = 1f
                     }) { Text("Centrar") }
-                    TextButton(onClick = { look = Look(1f, 1f, 0f) }) { Text("Sin filtro") }
-                    TextButton(enabled = !Wall.busy, onClick = {
-                        onChange(pending.copy(cx = cx, cy = cy, zoom = zoom, look = look))
-                        onUpscale()
-                    }) { Text("Mejorar con IA") }
+                    if (!prepared) {
+                        TextButton(onClick = { look = Look(1f, 1f, 0f) }) { Text("Sin filtro") }
+                        TextButton(enabled = !Wall.busy, onClick = {
+                            onChange(pending.copy(cx = cx, cy = cy, zoom = zoom, look = look))
+                            onUpscale()
+                        }) { Text("Mejorar con IA") }
+                    }
                 }
                 Button(onClick = done, modifier = Modifier.fillMaxWidth()) { Text("Listo") }
             }
@@ -1595,6 +1768,7 @@ fun FrameSheet(
     onUse: (TrayItem) -> Unit,
     onAdjust: () -> Unit,
     onRemove: () -> Unit,
+    onPrepare: () -> Unit,
     onSendNow: () -> Unit,
     onProbe: () -> Unit,
     onClose: () -> Unit,
@@ -1637,7 +1811,8 @@ fun FrameSheet(
                     HorizontalPager(state = pagerState, modifier = Modifier.weight(1f).fillMaxWidth().testTag("carrusel")) { page ->
                         val item = list[page]
                         val full = item.full
-                        val source = if (full != null && full.exists()) full else item.thumb
+                        // De una preparada para tinta se enseña su vista reducida: el tramado, encogido, se ve a puntos.
+                        val source = if (full != null && full.exists()) Ink.shown(full) else item.thumb
                         val bitmap = remember(item.id, source?.path) {
                             if (source != null) Renderer.preview(source, 1000)?.asImageBitmap() else null
                         }
@@ -1657,12 +1832,17 @@ fun FrameSheet(
                     }
                     val shown = list[pagerState.currentPage.coerceIn(0, list.size - 1)]
                     val isCurrent = currentId != null && currentId == shown.id
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Button(enabled = !busy && !isCurrent, onClick = { onUse(shown) }) {
                             Text(if (isCurrent) "Elegida" else "Usar esta")
                         }
                         if (pending != null) {
                             TextButton(onClick = onAdjust) { Text("Encuadrar") }
+                            if (!Ink.marked(pending.file)) TextButton(enabled = !busy, onClick = onPrepare) { Text("Tinta…") }
                             TextButton(onClick = onRemove) { Text("Quitar") }
                         }
                     }

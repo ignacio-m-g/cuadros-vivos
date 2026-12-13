@@ -1,16 +1,36 @@
 package app.cuadrosvivos.data
 
 import android.content.Context
+import app.cuadrosvivos.engine.Ink
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
-/** Imagen de una escena para un cuadro, con su encuadre. */
-data class SceneEntry(val frameId: String, val file: File, val cx: Float, val cy: Float, val zoom: Float)
+/**
+ * Imagen de una escena para un cuadro, con su encuadre. pos: puesto que ocupaba el cuadro, de
+ * izquierda a derecha, dentro del ámbito de la escena (-1 si la escena no tiene ámbito).
+ */
+data class SceneEntry(
+    val frameId: String,
+    val file: File,
+    val cx: Float,
+    val cy: Float,
+    val zoom: Float,
+    val pos: Int = -1,
+)
 
-/** Escena guardada: una imagen por cuadro, lista para aplicarse de golpe. */
-data class Scene(val id: String, val name: String, val entries: List<SceneEntry>)
+/**
+ * Escena guardada: una imagen por cuadro, lista para aplicarse de golpe. Si es de una habitación
+ * o de un grupo (su ámbito), cada imagen va al cuadro que ocupe hoy su puesto, no a un cuadro fijo.
+ */
+data class Scene(
+    val id: String,
+    val name: String,
+    val entries: List<SceneEntry>,
+    val roomId: String = "",
+    val groupId: String = "",
+)
 
 object Scenes {
     private fun root(ctx: Context): File {
@@ -40,10 +60,11 @@ object Scenes {
                             cx = item.optDouble("cx", 0.5).toFloat(),
                             cy = item.optDouble("cy", 0.5).toFloat(),
                             zoom = item.optDouble("zoom", 1.0).toFloat(),
+                            pos = item.optInt("pos", -1),
                         ),
                     )
                 }
-                out.add(Scene(dir.name, json.optString("name"), entries))
+                out.add(Scene(dir.name, json.optString("name"), entries, json.optString("room"), json.optString("group")))
             } catch (e: Exception) {
                 // escena ilegible: se ignora
             }
@@ -51,23 +72,30 @@ object Scenes {
         return out.sortedBy { it.name.lowercase() }
     }
 
-    /** Copia las imágenes a almacenamiento permanente y registra la escena. */
-    fun save(ctx: Context, name: String, entries: List<SceneEntry>) {
+    /**
+     * Copia las imágenes a almacenamiento permanente y registra la escena. Las preparadas para
+     * tinta se copian tal cual, con su nota, para que sigan enviándose sin retoques.
+     */
+    fun save(ctx: Context, name: String, entries: List<SceneEntry>, roomId: String = "", groupId: String = "") {
         val dir = File(root(ctx), UUID.randomUUID().toString())
         dir.mkdirs()
         val arr = JSONArray()
         entries.forEachIndexed { i, entry ->
             val fileName = "img_$i.img"
-            entry.file.copyTo(File(dir, fileName), overwrite = true)
+            val copy = File(dir, fileName)
+            entry.file.copyTo(copy, overwrite = true)
+            Ink.copyNotes(entry.file, copy)
             val item = JSONObject()
             item.put("frame", entry.frameId)
             item.put("file", fileName)
             item.put("cx", entry.cx.toDouble())
             item.put("cy", entry.cy.toDouble())
             item.put("zoom", entry.zoom.toDouble())
+            item.put("pos", entry.pos)
             arr.put(item)
         }
-        File(dir, "scene.json").writeText(JSONObject().put("name", name).put("items", arr).toString())
+        val json = JSONObject().put("name", name).put("items", arr).put("room", roomId).put("group", groupId)
+        File(dir, "scene.json").writeText(json.toString())
     }
 
     fun delete(ctx: Context, id: String) {

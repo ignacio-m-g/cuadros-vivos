@@ -29,7 +29,8 @@ object Store {
     /** Lee, transforma y guarda de forma atómica; devuelve la configuración resultante. */
     fun update(ctx: Context, transform: (Config) -> Config): Config {
         synchronized(lock) {
-            val next = transform(load(ctx))
+            // Si el cambio quita un cuadro o una pared, la distribución se recoloca sola.
+            val next = Layout.tidy(transform(load(ctx)))
             File(ctx.filesDir, CONFIG_FILE).writeText(next.toJson().toString())
             return next
         }

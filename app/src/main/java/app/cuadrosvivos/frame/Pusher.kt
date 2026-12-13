@@ -27,7 +27,12 @@ import java.util.concurrent.atomic.AtomicInteger
 class WakeResult(val ok: Boolean, val detail: String, val rssi: Int = 0, val fatal: Boolean = false)
 
 /** Un envío: el cuadro y el JPEG ya compuesto a su medida. */
-class Delivery(val frame: Frame, val jpeg: ByteArray)
+class Delivery(
+    val frame: Frame,
+    val jpeg: ByteArray,
+    /** Guardarla entre las anteriores del cuadro. No, por ejemplo, para la tarjeta de identificar. */
+    val record: Boolean = true,
+)
 
 /** Cómo acabó un envío; "why" explica el fallo en pocas palabras (puede ir vacío). */
 class Outcome(val ok: Boolean, val why: String)
@@ -378,7 +383,7 @@ object Pusher {
             val previous = Store.load(ctx).frames.firstOrNull { it.id == frame.id }?.lastFile ?: ""
             Store.updateFrame(ctx, frame.id) { it.copy(lastFile = filename) }
             thumbFile(ctx, frame.id).writeBytes(delivery.jpeg)
-            History.add(ctx, frame.id, delivery.jpeg)
+            if (delivery.record) History.add(ctx, frame.id, delivery.jpeg)
             if (previous.isNotBlank() && previous != filename) client.delete(previous)
         }
         return outcome

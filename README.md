@@ -31,9 +31,49 @@ Versiones: AGP 8.7.3, Kotlin 2.0.21, Gradle 8.9, compileSdk/targetSdk 35, minSdk
 
 - `ai/` Gemini (interpretar, generar), Brave (buscar, puntuar, descargar), orquestación
 - `frame/` API HTTP del cuadro, despertar BLE, detección en red, envío
-- `engine/` ajuste de imagen a resolución nativa
-- `data/` configuración y registro
-- `ui/` pantalla única con cuatro pestañas
+- `engine/` ajuste de imagen a resolución nativa y preparación para tinta (`Ink.kt`)
+- `data/` configuración, distribución de la casa (`Layout.kt`), biblioteca, escenas y registro
+- `ui/` pantalla única con cuatro pestañas; `DecoratorScreens.kt`: preparar para tinta y pestaña Casa
+
+## Decorador (fase 1)
+
+Lo que hay hecho del «Skill Decorador»: la casa, identificar, preparar para tinta y enviar lo
+preparado sin retoques. La foto de la estancia, la búsqueda en museos y la calibración son fases
+posteriores.
+
+**La casa** (⚙ → Casa). Cada cuadro cuelga en una pared de una habitación, de izquierda a derecha,
+y los que se ven juntos se unen en un grupo (díptico, tríptico o conjunto libre). «Identificar
+cuadros» envía a cada uno un número grande con su nombre; «Volver a poner lo que había» repone la
+última imagen enviada desde la app. Con la casa dada de alta, la pared agrupa los cuadros por
+habitación, la voz entiende «los del salón» o «el de la izquierda del salón», y una escena cuyos
+cuadros son de una misma habitación o grupo se aplica por puestos: su imagen de la izquierda va
+al cuadro que cuelgue a la izquierda.
+
+**Preparar para tinta** (ficha de una imagen → «Preparar para tinta…», o ficha de un cuadro →
+«Tinta…»). Todo en el móvil y en Kotlin puro (`engine/Ink.kt`):
+
+1. Recorte de la obra: se aparta el fondo de la foto (lo unido al borde por cambios suaves) y,
+   dentro, se busca el papel por el salto de luminosidad con el montaje. Si no hay salto claro
+   (una seda tan clara como el papel) se recorta a mano.
+2. Papel a blanco: el fondo se estima con un cierre morfológico a dos escalas más un desenfoque,
+   y la imagen se divide por él. La escala pequeña quita manchas suaves; la grande respeta las aguadas.
+3. Tinta: gris neutro con niveles (blanco forzado por encima de 238) y gamma de 1,15 a 1,6 según
+   lo densa que sea la obra, o la que se elija.
+4. Sellos: las manchas de rojo saturado, compactas y pequeñas, se repintan en rojo puro.
+5. Colocación: tamaño, margen y lado al que se apoya. En un díptico o tríptico cada obra se pega
+   al borde que da al centro del grupo. Una obra mucho más estrecha que el panel se propone
+   ampliada sobre su parte con más peso.
+6. Tramado Floyd–Steinberg a negro y blanco, con los sellos en rojo: modo Tinta. En Monocromo no
+   hay rojo. El modo Color (las seis tintas del panel) no está hecho.
+
+El resultado es un PNG a la resolución exacta del cuadro, que queda en la biblioteca con una vista
+reducida y una nota de sus ajustes (`.img`, `.img.pv`, `.img.ink`).
+
+**Envío sin retoques.** La API local del cuadro solo admite JPEG (`/upload`), así que el PNG no
+puede viajar como tal: se codifica en JPEG de calidad 100, a su tamaño exacto y sin ajuste de
+imagen, y eso es lo único que se le hace. Vale igual para un PNG de colores puros preparado fuera
+de la app y compartido con ella: se reconoce por sus colores. Si la imagen preparada se pone en un
+cuadro de otro tamaño, o se amplía a mano, se recompone como cualquier otra y se avisa.
 
 ## Pruebas
 
@@ -47,6 +87,11 @@ cuadros ni claves: usan cuadros BLOOMIN8 simulados (la misma API HTTP local) y s
 - `CuadroTest`: API del cuadro, despertar (con sus reintentos), envío con reintento de subida y rotación.
 - `FlujoTest`: de la petición a los cuadros (interpretar, buscar, revisar, generar, asignar, enviar, escenas, programación…).
 - `InterfazTest`: la app manejada en pantalla (tocar, escribir, deslizar y arrastrar).
+- `DecoradorTest`: la casa y sus grupos, la voz y las escenas por puestos, la preparación para
+  tinta sobre una pintura de ejemplo (recorte, papel, sellos, colocación), el envío tal cual e identificar.
+
+Las pruebas de tinta dejan en la rama `screens` (`tests/tinta-*.png`) lo que produce el motor de
+verdad, para poder verlo.
 
 Cada compilación las ejecuta en el emulador (`scripts/tests.sh`) y publica el resumen en la rama
 `screens`, en `tests/resumen.txt`, junto a las capturas. En local, con un emulador abierto:
@@ -77,6 +122,9 @@ programadas en segundo plano.
 
 ## Pendiente de validar con los cuadros reales
 
+- La preparación para tinta solo se ha probado con una pintura sintética. Falta verla con
+  originales de museo y en el panel: que el recorte automático acierte, que el papel quede limpio
+  y que el JPEG de calidad 100 salga en el cuadro sin puntos de color.
 - La rotación de fotos dentro del cuadro: sube sin mostrar (`show_now=0`) y después ordena
   `/show` con `play_type` 1, el mismo camino que falló al enviar.
 - Nombres de modelo de Gemini (editables en Ajustes).

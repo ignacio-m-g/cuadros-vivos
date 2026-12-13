@@ -203,6 +203,8 @@ fun FrameDialog(ctx: Context, initial: Frame, onDismiss: () -> Unit, onSave: (Fr
     var name by remember { mutableStateOf(initial.name) }
     var ip by remember { mutableStateOf(initial.ip) }
     var mac by remember { mutableStateOf(initial.bleMac) }
+    var model by remember { mutableStateOf(initial.model) }
+    var mat by remember { mutableStateOf(initial.mat) }
     var scanning by remember { mutableStateOf(false) }
     var found by remember { mutableStateOf(listOf<BleDevice>()) }
     var scanNote by remember { mutableStateOf("") }
@@ -218,6 +220,22 @@ fun FrameDialog(ctx: Context, initial: Frame, onDismiss: () -> Unit, onSave: (Fr
                 OutlinedTextField(name, { name = it }, label = { Text("Nombre (p. ej. Izquierda)") }, singleLine = true)
                 OutlinedTextField(ip, { ip = it }, label = { Text("IP") }, singleLine = true)
                 OutlinedTextField(mac, { mac = it }, label = { Text("MAC Bluetooth") }, singleLine = true)
+                OutlinedTextField(
+                    model, { model = it },
+                    label = { Text("Modelo (opcional)") },
+                    placeholder = { Text(initial.modelLabel.ifBlank { "BLOOMIN8…" }) },
+                    singleLine = true,
+                )
+                Text(
+                    "Resolución ${initial.targetWidth}×${initial.targetHeight}, " +
+                        (if (initial.vertical) "vertical" else "apaisado") +
+                        (if (initial.width > 0) " (leída del cuadro)" else " (por defecto, hasta que el cuadro conteste)"),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(checked = mat, onCheckedChange = { mat = it })
+                    Text("  Lleva paspartú")
+                }
                 TextButton(enabled = !scanning, onClick = {
                     scanning = true
                     scanNote = "Buscando…"
@@ -244,7 +262,7 @@ fun FrameDialog(ctx: Context, initial: Frame, onDismiss: () -> Unit, onSave: (Fr
             TextButton(
                 enabled = ip.isNotBlank(),
                 onClick = {
-                    onSave(initial.copy(name = name.trim(), ip = ip.trim(), bleMac = mac.trim().uppercase()))
+                    onSave(initial.copy(name = name.trim(), ip = ip.trim(), bleMac = mac.trim().uppercase(), model = model.trim(), mat = mat))
                 },
             ) { Text("Guardar") }
         },

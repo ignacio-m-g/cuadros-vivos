@@ -11,6 +11,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -41,12 +43,16 @@ import app.cuadrosvivos.data.Scenes
 import app.cuadrosvivos.data.Schedule
 import app.cuadrosvivos.data.Schedules
 import app.cuadrosvivos.data.Store
+import app.cuadrosvivos.engine.Ink
 import app.cuadrosvivos.engine.Look
+import app.cuadrosvivos.engine.Renderer
+import app.cuadrosvivos.frame.History
 import app.cuadrosvivos.frame.Pusher
 import app.cuadrosvivos.ui.Demo
 import app.cuadrosvivos.ui.MainActivity
 import app.cuadrosvivos.ui.Wall
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -120,15 +126,18 @@ class InterfazTest {
     /** Direcciones de los cuadros simulados en el orden de la demostración: pequeño, izquierdo y derecho. */
     private fun direcciones(): List<String> = listOf(peq.address, izq.address, der.address)
 
-    /** Abre la app; con "demo" arranca con los datos de demostración apuntando a los cuadros simulados. */
-    private fun abrir(demo: String? = null) {
+    /**
+     * Abre la app; con "demo" arranca con los datos de demostración apuntando a los cuadros
+     * simulados. visible: texto que debe verse cuando la pantalla de arranque ya está lista.
+     */
+    private fun abrir(demo: String? = null, visible: String = "Cuadros Vivos") {
         val intent = Intent(Lab.ctx, MainActivity::class.java)
         if (demo != null) {
             intent.putExtra("demo", demo)
             intent.putExtra("demoHosts", direcciones().joinToString(","))
         }
         escenario = ActivityScenario.launch(intent)
-        esperar(30, "que aparezca la pantalla principal") { hay("Cuadros Vivos") }
+        esperar(30, "que aparezca la pantalla de arranque") { hay(visible) }
     }
 
     private fun hay(text: String, parcial: Boolean = false): Boolean {
@@ -951,5 +960,171 @@ class InterfazTest {
         abrir("wall")
         esperar(30, "el aviso de versión nueva") { hay("Hay una versión nueva (compilación 99999)") }
         compose.onNodeWithText("Actualizar").assertIsDisplayed()
+    }
+
+    // ------------------------------------------------------------ La casa y la tinta
+
+    @Test
+    fun laParedAgrupaLosCuadrosPorHabitacionYLasEscenasLoRecuerdan() = prueba {
+        abrir("home")
+        esperar(10, "los rótulos de las habitaciones") { hay("Salón · díptico") }
+        compose.onNodeWithText("Despacho").assertIsDisplayed()
+        // El díptico va primero, de izquierda a derecha, y el del despacho después y más apartado.
+        val a = compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").fetchSemanticsNode().boundsInRoot
+        val b = compose.onNodeWithContentDescription("Cuadro Marco grande Der").fetchSemanticsNode().boundsInRoot
+        val c = compose.onNodeWithContentDescription("Cuadro Cuadro pequeño").fetchSemanticsNode().boundsInRoot
+        assertTrue("Orden en la pared: $a, $b, $c", a.right <= b.left && b.right <= c.left)
+        assertTrue("Los del díptico van más juntos que los de paredes distintas", b.left - a.right < c.left - b.right)
+
+        // Al guardar la escena se dice de dónde es, y queda ligada a ese grupo y a sus puestos.
+        compose.onNodeWithText("Guardar escena").performClick()
+        esperar(5, "el diálogo para nombrar la escena") { hay("Nombre (p. ej. Navidad)") }
+        assertTrue(hay("Escena de Salón · díptico", parcial = true))
+        compose.onNodeWithText("Nombre (p. ej. Navidad)").performTextInput("Tarde")
+        compose.onNodeWithText("Guardar").assertIsEnabled().performClick()
+        esperar(5, "la confirmación") { hay("Escena «Tarde» guardada.") }
+        val saved = Scenes.list(Lab.ctx).first { it.name == "Tarde" }
+        assertEquals("demo-g1", saved.groupId)
+        assertEquals("demo-salon", saved.roomId)
+        assertEquals(listOf(0), saved.entries.map { it.pos })
+
+        compose.onNodeWithText("Escenas").performClick()
+        esperar(5, "la escena con su habitación") { hay("Salón · díptico · 1 cuadro(s) · sin programar") }
+    }
+
+    @Test
+    fun enLaPestanaCasaSeOrdenanUnenYMuevenLosCuadros() = prueba {
+        abrir("rooms", "Identificar cuadros")
+        assertTrue(hay("Salón"))
+        assertTrue(hay("Despacho"))
+        assertTrue(hay("1 · Marco grande Izq"))
+        assertTrue(hay("2 · Marco grande Der"))
+        assertTrue(hay("3 · Cuadro pequeño"))
+        assertTrue(hay("2160×3060 · vertical · BLOOMIN8 28,5″ · Spectra 6"))
+        assertTrue(hay("Díptico: Marco grande Izq + Marco grande Der"))
+        assertTrue(hay("┃ se ven juntos"))
+
+        // Separarlos deshace el díptico; unirlos lo rehace.
+        compose.onNodeWithText("Separar").performScrollTo().performClick()
+        esperar(5, "que el díptico desaparezca") { hay("┊ sueltos") && !hay("Díptico: Marco grande Izq + Marco grande Der") }
+        assertTrue(Store.load(Lab.ctx).groups.isEmpty())
+        compose.onNodeWithText("Unir con el siguiente").performScrollTo().performClick()
+        esperar(5, "que vuelva el díptico") { hay("Díptico: Marco grande Izq + Marco grande Der") }
+
+        // Pasar el primero a la derecha: el díptico sigue, en el orden nuevo.
+        compose.onAllNodesWithText("▶")[0].performScrollTo().performClick()
+        esperar(5, "el orden nuevo") { hay("1 · Marco grande Der") && hay("Díptico: Marco grande Der + Marco grande Izq") }
+        assertEquals(listOf("demo-r", "demo-l"), Store.load(Lab.ctx).groups.first().frames)
+
+        // La paleta del grupo.
+        compose.onNodeWithText("Monocromo").performScrollTo().performClick()
+        esperar(5, "la paleta del grupo") { Store.load(Lab.ctx).groups.first().mode == "mono" }
+
+        // Una habitación nueva, y el cuadro pequeño se cuelga en ella.
+        compose.onNodeWithText("+ Nueva habitación").performScrollTo().performClick()
+        esperar(5, "el diálogo de la habitación") { hay("Nombre (p. ej. Salón)") }
+        compose.onNodeWithText("Nombre (p. ej. Salón)").performTextInput("Cocina")
+        compose.onNodeWithText("Guardar").performClick()
+        esperar(5, "la habitación nueva") { Store.load(Lab.ctx).rooms.any { it.name == "Cocina" } && hay("Cocina") }
+        compose.onAllNodesWithText("Mover")[2].performScrollTo().performClick()
+        esperar(5, "la lista de paredes") { hay("¿Dónde cuelga «Cuadro pequeño»?") }
+        compose.onNode(hasText("Cocina") and hasAnyAncestor(isDialog())).performClick()
+        esperar(5, "el cuadro en la cocina") { Store.load(Lab.ctx).roomOf("demo-s")?.name == "Cocina" }
+        assertEquals("Los cuadros no se pierden al moverlos", 3, Store.load(Lab.ctx).frames.size)
+
+        // De vuelta en la pared, cada habitación con su rótulo.
+        compose.onNodeWithText("← Volver").performClick()
+        esperar(10, "la pared con las habitaciones") { hay("Cocina") && hay("Salón · díptico") }
+    }
+
+    @Test
+    fun identificarEnviaLasTarjetasYLuegoSeReponeLoQueHabia() = prueba {
+        abrir("rooms", "Identificar cuadros")
+        val before = History.list(Lab.ctx, "demo-l").size
+        compose.onNodeWithText("Identificar cuadros").performClick()
+        esperar(120, "que termine de identificar") { hay("Tarjeta con su número en 3 cuadro(s).", parcial = true) }
+        assertEquals(1, izq.uploads().size)
+        assertEquals(1, der.uploads().size)
+        assertEquals(1, peq.uploads().size)
+        assertEquals(Pair(1200, 1600), Img.medida(peq.enPantalla()))
+        Img.exigir("Franja de la tarjeta", Img.ROJO, Img.color(izq.enPantalla(), 0.5f, 0.008f), 30)
+        assertEquals("La tarjeta no entra en las anteriores", before, History.list(Lab.ctx, "demo-l").size)
+
+        // Solo el izquierdo tenía imágenes puestas desde la app: a él se le devuelve la última.
+        compose.onNodeWithText("Volver a poner lo que había").assertIsDisplayed().performClick()
+        esperar(120, "que se reponga la imagen anterior") { hay("Imagen anterior repuesta en 1 cuadro(s).", parcial = true) }
+        assertEquals(2, izq.uploads().size)
+        assertArrayEquals(History.list(Lab.ctx, "demo-l").first().readBytes(), izq.enPantalla())
+        assertEquals(1, der.uploads().size)
+    }
+
+    @Test
+    fun sePreparaUnaObraParaTintaYSeEnviaTalCual() = prueba {
+        abrir("prep")
+        esperar(20, "el diálogo de preparar") { hay("Preparar para tinta") }
+        esperar(90, "la vista previa") { compose.onAllNodesWithTag("vista-tinta").fetchSemanticsNodes(false).isNotEmpty() }
+        esperar(30, "el resumen de la preparación") { hay("sellos en rojo", parcial = true) && hay("(automática)", parcial = true) }
+        compose.onNodeWithText("Guardar y poner en Marco grande Izq").assertIsDisplayed()
+        // En el cuadro izquierdo de un díptico la obra se apoya a la derecha; en el derecho, a la izquierda.
+        compose.onNodeWithText("A la derecha").assertIsSelected()
+        compose.onNode(hasText("Marco grande Der") and hasAnyAncestor(isDialog())).performClick()
+        esperar(5, "el cambio de cuadro") { hay("Guardar y poner en Marco grande Der") }
+        compose.onNodeWithText("A la izquierda").assertIsSelected()
+        compose.onNode(hasText("Marco grande Izq") and hasAnyAncestor(isDialog())).performClick()
+        esperar(5, "la vuelta al cuadro izquierdo") { hay("Guardar y poner en Marco grande Izq") }
+        compose.onNodeWithText("A la derecha").assertIsSelected()
+        compose.onNodeWithText("Automático").assertIsSelected()
+
+        compose.onNodeWithText("Guardar y poner en Marco grande Izq").performClick()
+        esperar(150, "que se prepare la imagen") { Wall.status.startsWith("Preparada para tinta y pendiente en Marco grande Izq") }
+        val pending = Wall.pending["demo-l"]
+        assertNotNull(pending)
+        assertTrue(Ink.marked(pending!!.file))
+        assertEquals(Pair(2160, 3060), Renderer.bounds(pending.file))
+        assertEquals("Tinta · Pintura a tinta de ejemplo", pending.item.label)
+        assertTrue("Queda en la biblioteca", Gallery.contains(Lab.ctx, pending.file))
+        assertFalse("El diálogo se cierra", hay("Guardar y poner en Marco grande Izq"))
+
+        // En su ficha ya no se ofrece ajuste de imagen: se envía tal cual.
+        compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").performClick()
+        esperar(5, "la ficha del cuadro") { hay("Encuadrar") }
+        assertFalse("Lo ya preparado no se vuelve a preparar", hay("Tinta…"))
+        compose.onNodeWithText("Encuadrar").performClick()
+        esperar(5, "el diálogo de encuadre") { hay("Imagen preparada para tinta: se envía tal cual.", parcial = true) }
+        assertFalse(hay("Saturación", parcial = true))
+        compose.onNodeWithText("Listo").performClick()
+        esperar(5, "que se cierre el encuadre") { !hay("Imagen preparada para tinta: se envía tal cual.", parcial = true) }
+
+        compose.onNodeWithText("Enviar (1)").performClick()
+        esperar(120, "que termine el envío") { terminado("Enviadas") }
+        assertEquals("Enviadas 1. $enviadasTodas", Wall.status)
+        assertArrayEquals(Ink.transport(pending.file)!!.first, izq.enPantalla())
+        assertTrue(Lab.registro().contains("se envía tal cual"))
+    }
+
+    @Test
+    fun desdeLaFichaDeUnaImagenSeAbreLaPreparacionParaTinta() = prueba {
+        abrir("wall")
+        compose.onNodeWithText("Biblioteca").performClick()
+        esperar(5, "la biblioteca") { hayDescripcion("Póster de ejemplo · ALPES") }
+        compose.onNodeWithContentDescription("Póster de ejemplo · ALPES").performClick()
+        esperar(5, "la ficha de la imagen") { hay("Preparar para tinta…") }
+        compose.onNodeWithText("Preparar para tinta…").performScrollTo().performClick()
+        esperar(30, "el diálogo de preparar") { hay("Guardar y poner en", parcial = true) }
+        esperar(90, "la vista previa") { compose.onAllNodesWithTag("vista-tinta").fetchSemanticsNodes(false).isNotEmpty() }
+        // Sin la casa dada de alta no hay centro de grupo: la obra va centrada.
+        compose.onNodeWithText("Centrada").assertIsSelected()
+        compose.onNodeWithText("Tinta: negro, blanco y rojo").assertIsSelected()
+
+        // Recorte a mano: aparece el editor y al terminar queda marcado.
+        compose.onNodeWithText("A mano").performScrollTo().performClick()
+        esperar(5, "el editor de recorte") { compose.onAllNodesWithTag("recorte").fetchSemanticsNodes(false).isNotEmpty() && hay("Hecho") }
+        compose.onNodeWithText("Hecho").performScrollTo().performClick()
+        esperar(30, "volver a la vista previa") { compose.onAllNodesWithTag("vista-tinta").fetchSemanticsNodes(false).isNotEmpty() }
+        compose.onNodeWithText("A mano").assertIsSelected()
+
+        compose.onNodeWithText("Cancelar").performClick()
+        esperar(5, "que se cierre") { !hay("Guardar y poner en", parcial = true) }
+        assertEquals("No se ha guardado nada", 10, Gallery.list(Lab.ctx).size)
     }
 }

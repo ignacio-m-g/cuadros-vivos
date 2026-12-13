@@ -3,6 +3,7 @@ package app.cuadrosvivos.engine
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
@@ -100,6 +101,40 @@ object Renderer {
         val turned = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
         if (turned != raw) raw.recycle()
         return turned
+    }
+
+    /**
+     * Un trozo de la imagen (rect en píxeles de la imagen tal como se ve), reducido por "sample".
+     * Siempre que se puede se decodifica solo ese trozo: los originales de museo son enormes y
+     * abrirlos enteros a tamaño real no cabe en memoria.
+     */
+    @Suppress("DEPRECATION")
+    fun region(file: File, rect: Rect, sample: Int): Bitmap? {
+        if (rotationOf(file) == 0) {
+            try {
+                val decoder = BitmapRegionDecoder.newInstance(file.path, false)
+                if (decoder != null) {
+                    try {
+                        val opts = BitmapFactory.Options()
+                        opts.inSampleSize = sample
+                        val part = decoder.decodeRegion(rect, opts)
+                        if (part != null) return part
+                    } finally {
+                        decoder.recycle()
+                    }
+                }
+            } catch (e: Exception) {
+                // Formato que no se deja decodificar por trozos: se abre entera, reducida.
+            }
+        }
+        val whole = decode(file, sample) ?: return null
+        val left = (rect.left / sample).coerceIn(0, whole.width - 1)
+        val top = (rect.top / sample).coerceIn(0, whole.height - 1)
+        val width = (rect.width() / sample).coerceIn(1, whole.width - left)
+        val height = (rect.height() / sample).coerceIn(1, whole.height - top)
+        val cut = Bitmap.createBitmap(whole, left, top, width, height)
+        if (cut != whole) whole.recycle()
+        return cut
     }
 
     /** Tamaño real de la imagen tal como debe verse (ya girada), o null si no se puede decodificar. */

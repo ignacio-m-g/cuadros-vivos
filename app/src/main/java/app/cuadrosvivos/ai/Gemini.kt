@@ -9,6 +9,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.text.Normalizer
 import java.util.concurrent.TimeUnit
 
 /** Orden ya interpretada. mode: "search" (buscar en internet) o "generate" (crear con IA). */
@@ -127,18 +128,18 @@ object Gemini {
     }
 
     fun parseOrder(cfg: Config, spoken: String): Order {
-        val frameList = cfg.frames.mapIndexed { i, f -> "$i: ${f.name.ifBlank { "Cuadro ${i + 1}" }}" }
+        val frameList = cfg.frames.mapIndexed { i, f -> "$i: ${f.name.ifBlank { "Cuadro ${i + 1}" }}${whereIs(cfg, f.id)}" }
             .joinToString("\n")
         val instructions = """
 Eres el intérprete de órdenes de una app que pone imágenes en cuadros digitales verticales.
-Cuadros disponibles (índice: nombre):
+Cuadros disponibles (índice: nombre, y dónde cuelga si se sabe):
 $frameList
 
 Devuelve solo un objeto JSON con estos campos:
 - "mode": "search" si piden una imagen que ya existe (póster de película, portada o arte de un juego, foto, obra conocida); "generate" si piden crear o generar una imagen nueva.
 - "query": para "search", consulta de búsqueda de imágenes corta y eficaz: nombre exacto de la obra más un término que lleve a la ilustración limpia y en alta resolución (official poster, key art, artwork, textless poster, 4k wallpaper). No añadas palabras como box, juego de mesa o producto. Cadena vacía para "generate".
 - "prompt": para "generate", descripción detallada en inglés de la imagen, en composición vertical, incluyendo cualquier texto que deba aparecer escrito tal cual. Cadena vacía para "search".
-- "frames": lista de índices de los cuadros destino. Si no se indica ninguno, o se dice "cada cuadro" o "los cuadros", incluye todos.
+- "frames": lista de índices de los cuadros destino. Si no se indica ninguno, o se dice "cada cuadro" o "los cuadros", incluye todos. Si nombran una habitación ("los del salón", "en el dormitorio"), incluye todos los cuadros de esa habitación y ninguno más. Si además dicen una posición ("el de la izquierda del salón", "el del centro"), solo el que ocupa ese puesto en esa habitación: el puesto manda sobre el nombre del cuadro.
 - "split": true solo si piden repartir, dividir, partir o extender UNA misma imagen apaisada o panorámica entre dos cuadros que están uno junto a otro. En ese caso la "query" o el "prompt" deben pedir una imagen horizontal y panorámica (wide panoramic landscape). false en cualquier otro caso.
 
 Orden del usuario: $spoken
@@ -231,6 +232,49 @@ Devuelve solo un array JSON con un objeto por imagen, con estos campos:
     }
 
     /** Intérprete de reserva, sin IA: palabras clave y nombres de cuadro. */
+    /** En minúsculas y sin acentos, para comparar lo dicho con los nombres dados de alta. */
+    private fun plain(text: String): String {
+        return Normalizer.normalize(text.lowercase(), Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")
+    }
+
+    /** Dónde cuelga un cuadro, para que el intérprete entienda «los del salón» o «el de la izquierda». */
+    private fun whereIs(cfg: Config, frameId: String): String {
+        val wall = cfg.wallOf(frameId) ?: return ""
+        val room = cfg.rooms.firstOrNull { it.id == wall.roomId }?.name ?: return ""
+        val inRoom = cfg.framesIn(wall.roomId)
+        val index = inRoom.indexOfFirst { it.id == frameId }
+        val place = when {
+            inRoom.size < 2 -> "único cuadro"
+            index == 0 -> "puesto 1 de ${inRoom.size}, el de la izquierda"
+            index == inRoom.size - 1 -> "puesto ${index + 1} de ${inRoom.size}, el de la derecha"
+            else -> "puesto ${index + 1} de ${inRoom.size}, en el centro"
+        }
+        return " — habitación «$room», $place"
+    }
+
+    /**
+     * Cuadros a los que se refiere una orden que nombra una habitación («los del salón», «el de la
+     * izquierda del salón»), como índices de cfg.frames; vacío si no nombra ninguna.
+     */
+    fun roomTargets(cfg: Config, spoken: String): List<Int> {
+        val text = plain(spoken)
+        val words = text.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+        val room = cfg.rooms
+            .filter { it.name.isNotBlank() && text.contains(plain(it.name.trim())) }
+            .maxByOrNull { it.name.length }
+            ?: return emptyList()
+        val inRoom = cfg.framesIn(room.id)
+        if (inRoom.isEmpty()) return emptyList()
+        val chosen = when {
+            inRoom.size < 2 -> inRoom
+            words.contains("izquierda") || words.contains("izquierdo") -> listOf(inRoom.first())
+            words.contains("derecha") || words.contains("derecho") -> listOf(inRoom.last())
+            words.contains("centro") || words.contains("medio") || words.contains("central") -> listOf(inRoom[inRoom.size / 2])
+            else -> inRoom
+        }
+        return chosen.map { f -> cfg.frames.indexOfFirst { it.id == f.id } }.filter { it >= 0 }
+    }
+
     fun parseLocally(cfg: Config, spoken: String): Order {
         val text = spoken.lowercase()
         // Por palabras completas: «vista general» o «recrea» no deben tomarse por «genera» o «crea».
@@ -243,14 +287,33 @@ Devuelve solo un array JSON con un objeto por imagen, con estos campos:
         val mode = if (withAi || words.any { generateVerbs.contains(it) }) "generate" else "search"
 
         val indexes = ArrayList<Int>()
-        cfg.frames.forEachIndexed { i, f ->
-            val name = f.name.trim().lowercase()
-            if (name.isNotEmpty() && text.contains(name)) indexes.add(i)
+        // Una habitación nombrada manda: sus cuadros, o el del puesto que se diga dentro de ella.
+        indexes.addAll(roomTargets(cfg, spoken))
+        if (indexes.isEmpty()) {
+            cfg.frames.forEachIndexed { i, f ->
+                val name = f.name.trim().lowercase()
+                if (name.isNotEmpty() && text.contains(name)) indexes.add(i)
+            }
         }
         if (indexes.isEmpty()) indexes.addAll(cfg.frames.indices)
 
         var query = text
         val noise = ArrayList<String>()
+        for (room in cfg.rooms.sortedByDescending { it.name.length }) {
+            // Tal como está dada de alta y también sin acentos, por si se escribe «salon».
+            for (name in setOf(room.name.trim().lowercase(), plain(room.name.trim()))) {
+                if (name.isEmpty()) continue
+                for (place in listOf("el de la izquierda", "el de la derecha", "el del centro", "el del medio", "los cuadros", "los", "el cuadro")) {
+                    noise.add("en $place del $name")
+                    noise.add("en $place de la $name")
+                    noise.add("en $place de $name")
+                }
+                noise.add("en el $name")
+                noise.add("en la $name")
+                noise.add("del $name")
+                noise.add("de la $name")
+            }
+        }
         for (f in cfg.frames) {
             val name = f.name.trim().lowercase()
             if (name.isNotEmpty()) {

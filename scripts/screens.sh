@@ -28,4 +28,10 @@ shot 07-config settings
 adb shell cmd uimode night no
 shot 08-pared-claro wall
 shot 09-ficha-claro sheet
+# La casa dada de alta: pared agrupada por habitaciones, la pestaña Casa y la preparación para tinta.
+adb shell cmd uimode night yes
+shot 11-pared-casa home
+shot 12-casa rooms
+shot 13-tinta prep
+adb shell cmd uimode night no
 ls -la shots

@@ -1,6 +1,7 @@
 package app.cuadrosvivos.data
 
 import android.content.Context
+import app.cuadrosvivos.engine.Ink
 import java.io.File
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicInteger
@@ -70,6 +71,7 @@ object Gallery {
     fun delete(ctx: Context, file: File) {
         if (!contains(ctx, file)) return
         sidecar(file).delete()
+        Ink.deleteNotes(file)
         file.delete()
     }
 }

@@ -4,13 +4,18 @@ import android.content.Context
 import android.net.Uri
 import app.cuadrosvivos.data.Config
 import app.cuadrosvivos.data.Frame
+import app.cuadrosvivos.data.FrameGroup
 import app.cuadrosvivos.data.Gallery
 import app.cuadrosvivos.data.Scene
 import app.cuadrosvivos.data.Store
+import app.cuadrosvivos.engine.Ink
+import app.cuadrosvivos.engine.InkScan
+import app.cuadrosvivos.engine.InkSpec
 import app.cuadrosvivos.engine.Look
 import app.cuadrosvivos.engine.Looks
 import app.cuadrosvivos.engine.Renderer
 import app.cuadrosvivos.frame.Delivery
+import app.cuadrosvivos.frame.History
 import app.cuadrosvivos.frame.Pusher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -18,6 +23,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.Collections
@@ -71,6 +77,18 @@ object Assistant {
         val secs = (System.currentTimeMillis() - started) / 1000
         Store.log(ctx, "Orden: «$spoken» → $what en ${order.frames.size} cuadro(s) ($secs s)")
         order
+    }
+
+    /**
+     * Imagen lista para ponerse en un cuadro. Una ya preparada para tinta va entera y sin ajuste
+     * de imagen, que es como se envía tal cual; las demás parten de su centro de interés.
+     */
+    fun pendingOf(item: TrayItem, file: File): Pending {
+        return if (Ink.marked(file)) {
+            Pending(item, file, 0.5f, 0.5f, 1f, null, Ink.NEUTRAL)
+        } else {
+            Pending(item, file, item.cx, item.cy, 1f)
+        }
     }
 
     private fun targets(cfg: Config, order: Order): List<Frame> {
@@ -253,7 +271,23 @@ object Assistant {
             preferred[0].targetWidth == preferred[1].targetWidth &&
             preferred[0].targetHeight == preferred[1].targetHeight
         ) {
+            // Si los dos son de un mismo grupo, manda el orden en que cuelgan: izquierda y derecha.
+            val shared = cfg.groupOf(preferred[0].id)
+            if (shared != null && shared.frames.contains(preferred[1].id) &&
+                shared.frames.indexOf(preferred[1].id) < shared.frames.indexOf(preferred[0].id)
+            ) {
+                return Pair(preferred[1], preferred[0])
+            }
             return Pair(preferred[0], preferred[1])
+        }
+        // Un díptico dado de alta en la distribución de la casa es la pareja natural.
+        for (declared in cfg.groups) {
+            val members = cfg.framesOf(declared)
+            if (members.size == 2 && members[0].targetWidth == members[1].targetWidth &&
+                members[0].targetHeight == members[1].targetHeight
+            ) {
+                return Pair(members[0], members[1])
+            }
         }
         val group = cfg.frames.groupBy { Pair(it.targetWidth, it.targetHeight) }.values
             .filter { it.size >= 2 }
@@ -345,7 +379,7 @@ object Assistant {
             }
             if (file != null && chosen != null) {
                 val ready = chosen.copy(full = file)
-                out[frame.id] = Pending(ready, file, ready.cx, ready.cy, 1f)
+                out[frame.id] = pendingOf(ready, file)
             }
         }
         return out
@@ -370,13 +404,38 @@ object Assistant {
             val frame = pair.first
             val p = pair.second
             val jpeg = withContext(Dispatchers.Default) {
-                val bitmap = Renderer.fit(p.file, frame.targetWidth, frame.targetHeight, p.cx, p.cy, p.zoom, p.look)
-                if (bitmap == null) {
-                    null
+                // Una imagen ya preparada para este panel viaja tal cual: ni se reescala ni se le
+                // aplica el ajuste de imagen, que es lo que le haría perder la tinta pura.
+                val whole = p.split == null && p.zoom <= 1.001f
+                val prepared = Ink.isPrepared(p.file)
+                val direct = if (prepared && whole && Ink.exactFor(p.file, frame.targetWidth, frame.targetHeight)) {
+                    Ink.transport(p.file)
                 } else {
-                    val bytes = Renderer.toJpeg(bitmap)
-                    bitmap.recycle()
-                    bytes
+                    null
+                }
+                if (direct != null) {
+                    Store.log(
+                        ctx,
+                        "${frame.name}: imagen preparada para tinta; se envía tal cual " +
+                            "(JPEG de calidad ${direct.second}, ${direct.first.size / 1024} KB)",
+                    )
+                    direct.first
+                } else {
+                    if (Ink.marked(p.file)) {
+                        Store.log(
+                            ctx,
+                            "${frame.name}: la imagen estaba preparada para tinta, pero para otro tamaño o con otro " +
+                                "encuadre; se recompone y puede perder la tinta pura",
+                        )
+                    }
+                    val bitmap = Renderer.fit(p.file, frame.targetWidth, frame.targetHeight, p.cx, p.cy, p.zoom, p.look)
+                    if (bitmap == null) {
+                        null
+                    } else {
+                        val bytes = Renderer.toJpeg(bitmap)
+                        bitmap.recycle()
+                        bytes
+                    }
                 }
             }
             if (jpeg != null) ready.add(Triple(frame, p, jpeg))
@@ -476,7 +535,12 @@ object Assistant {
             try {
                 val input = ctx.contentResolver.openInputStream(uri) ?: continue
                 val file = input.use { Gallery.addStream(ctx, it, "Foto importada") }
-                if (Renderer.bounds(file) == null) Gallery.delete(ctx, file) else out.add(file)
+                if (Renderer.bounds(file) == null) {
+                    Gallery.delete(ctx, file)
+                } else {
+                    Ink.adopt(file)
+                    out.add(file)
+                }
             } catch (e: Exception) {
                 Store.log(ctx, "No se pudo importar una foto: ${e.message}")
             }
@@ -557,16 +621,137 @@ object Assistant {
         "Rotación en marcha en ${ok.joinToString(", ") { it.first }}: ${ok[0].second} fotos, cambio cada $every. La hace el propio cuadro.$missing"
     }
 
-    /** Convierte una escena guardada en envíos, emparejando cada imagen con su cuadro actual. */
+    /**
+     * Convierte una escena guardada en envíos. Si la escena es de una habitación o de un grupo,
+     * cada imagen va al cuadro que ocupa hoy su puesto (el de la izquierda sigue yendo a la
+     * izquierda aunque los cuadros se hayan cambiado de sitio); si no, a su cuadro de siempre.
+     */
     fun scenePendings(config: Config, scene: Scene): List<Pair<Frame, Pending>> {
         val frames = config.frames.associateBy { it.id }
+        val scope = config.framesOfScope(scene.roomId, scene.groupId)
+        val byPlace = scope.isNotEmpty() && scene.entries.all { it.pos >= 0 && it.pos < scope.size }
+        val taken = HashSet<String>()
         val out = ArrayList<Pair<Frame, Pending>>()
         for (entry in scene.entries) {
-            val frame = frames[entry.frameId] ?: continue
-            val item = TrayItem(id = entry.file.path, thumb = entry.file, full = entry.file, candidate = null, label = scene.name)
-            out.add(Pair(frame, Pending(item, entry.file, entry.cx, entry.cy, entry.zoom)))
+            val frame = (if (byPlace) scope[entry.pos] else frames[entry.frameId]) ?: continue
+            if (!taken.add(frame.id)) continue
+            val item = TrayItem(
+                id = entry.file.path,
+                thumb = Ink.shown(entry.file),
+                full = entry.file,
+                candidate = null,
+                label = scene.name,
+            )
+            val look = if (Ink.marked(entry.file)) Ink.NEUTRAL else Looks.current
+            out.add(Pair(frame, Pending(item, entry.file, entry.cx, entry.cy, entry.zoom, null, look)))
         }
         return out
+    }
+
+    /**
+     * Prepara una obra para un cuadro de tinta electrónica y la guarda en la biblioteca, a la
+     * resolución exacta del panel y solo con sus colores, lista para enviarse sin más retoques.
+     */
+    suspend fun prepare(
+        ctx: Context,
+        source: File,
+        label: String,
+        frame: Frame,
+        scan: InkScan,
+        spec: InkSpec,
+    ): TrayItem = withContext(Dispatchers.Default) {
+        val started = System.currentTimeMillis()
+        val w = frame.targetWidth
+        val h = frame.targetHeight
+        val full = Ink.render(source, scan, spec, w, h, true) ?: throw IOException("No se pudo leer la imagen original")
+        val png = Ink.png(full.bitmap)
+        full.bitmap.recycle()
+        val kind = if (spec.mode == FrameGroup.MODE_MONO) "Monocromo" else "Tinta"
+        val plain = label.removePrefix("Tinta · ").removePrefix("Monocromo · ")
+        val text = "$kind · ${plain.ifBlank { "obra" }}".take(160)
+        val file = Gallery.addBytes(ctx, png, text)
+        // Vista reducida en tonos continuos: es lo que se enseña en la app (el tramado, reducido, se ve a puntos).
+        val small = Ink.render(source, scan, spec, max(1, w / 4), max(1, h / 4), false)
+        if (small != null) {
+            Ink.previewFile(file).writeBytes(Ink.jpeg(small.bitmap, 90))
+            small.bitmap.recycle()
+        }
+        val note = JSONObject()
+        note.put("w", w)
+        note.put("h", h)
+        note.put("mode", spec.mode)
+        note.put("frame", frame.id)
+        note.put("source", plain.take(160))
+        note.put("gamma", full.gamma.toDouble())
+        note.put("spec", spec.toJson())
+        Ink.noteFile(file).writeText(note.toString())
+        val secs = (System.currentTimeMillis() - started) / 100L / 10f
+        val grown = if (full.upscale > 1.03f) ", original ampliado x${(full.upscale * 100f).toInt() / 100f}" else ""
+        Store.log(
+            ctx,
+            "Preparada para tinta ($kind) para ${frame.name}: ${w}x$h, gamma ${(full.gamma * 100f).toInt() / 100f}, " +
+                "${full.seals} sello(s) en rojo$grown, ${png.size / 1024} KB en $secs s",
+        )
+        TrayItem(id = file.path, thumb = Ink.shown(file), full = file, candidate = null, label = text)
+    }
+
+    /** Resumen de un envío a varios cuadros que no son imágenes de la biblioteca (identificar, restaurar). */
+    private fun summary(done: String, frames: List<Frame>, outcomes: Map<String, app.cuadrosvivos.frame.Outcome>): String {
+        val ok = frames.filter { outcomes[it.id]?.ok == true }
+        val failed = frames.filter { outcomes[it.id]?.ok != true }
+        if (failed.isEmpty()) return "$done en ${ok.size} cuadro(s). Tardan en torno a medio minuto en repintar."
+        val reasons = failed.joinToString(". ") { f ->
+            val why = outcomes[f.id]?.why ?: ""
+            if (why.isBlank()) f.name else "${f.name}: $why"
+        }
+        return "$done en ${ok.size}; ${failed.size} no respondieron. $reasons. Mira ⚙ → Log para el detalle."
+    }
+
+    /**
+     * Identificar: cada cuadro enseña un número grande, su nombre y dónde está dado de alta, para
+     * saber cuál es cuál en la pared. La tarjeta no pasa a sus imágenes anteriores.
+     */
+    suspend fun identify(ctx: Context, progress: (String) -> Unit): String {
+        val cfg = Store.load(ctx)
+        val frames = cfg.ordered()
+        if (frames.isEmpty()) return "No hay cuadros dados de alta."
+        progress("Preparando las tarjetas…")
+        val deliveries = withContext(Dispatchers.Default) {
+            frames.mapIndexed { i, frame ->
+                val card = Ink.numberCard(
+                    i + 1,
+                    frame.name.ifBlank { "Cuadro ${i + 1}" },
+                    cfg.placeLabel(frame.id),
+                    frame.targetWidth,
+                    frame.targetHeight,
+                )
+                val bytes = Renderer.toJpeg(card)
+                card.recycle()
+                Delivery(frame, bytes, false)
+            }
+        }
+        progress("Despertando ${frames.size} cuadro(s) para identificarlos… (si duermen, puede tardar un minuto)")
+        val outcomes = Pusher.sendAll(ctx, deliveries, cfg.syncRepaint, progress)
+        Store.log(ctx, "Identificar: tarjetas enviadas a ${outcomes.values.count { it.ok }} de ${frames.size} cuadro(s)")
+        return summary("Tarjeta con su número", frames, outcomes)
+    }
+
+    /** Si hay algo que restaurar: algún cuadro con una imagen anterior enviada desde la app. */
+    fun canRestore(ctx: Context): Boolean = Store.load(ctx).frames.any { History.list(ctx, it.id).isNotEmpty() }
+
+    /** Vuelve a poner en cada cuadro la última imagen que se le envió desde la app (después de identificar). */
+    suspend fun restore(ctx: Context, progress: (String) -> Unit): String {
+        val cfg = Store.load(ctx)
+        val deliveries = withContext(Dispatchers.IO) {
+            cfg.ordered().mapNotNull { frame ->
+                val last = History.list(ctx, frame.id).firstOrNull()
+                if (last == null) null else Delivery(frame, last.readBytes(), false)
+            }
+        }
+        if (deliveries.isEmpty()) return "Ningún cuadro tiene una imagen anterior enviada desde esta app."
+        progress("Devolviendo a ${deliveries.size} cuadro(s) su imagen anterior…")
+        val outcomes = Pusher.sendAll(ctx, deliveries, cfg.syncRepaint, progress)
+        return summary("Imagen anterior repuesta", deliveries.map { it.frame }, outcomes)
     }
 
     /** Sustituye la imagen pendiente por una versión de más resolución hecha con el modelo de imagen. */

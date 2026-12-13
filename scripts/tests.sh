@@ -25,10 +25,11 @@ echo "gradle terminó con código $?" > "$OUT/estado.txt"
 RES=app/build/outputs/androidTest-results/connected
 python3 scripts/resumen_pruebas.py "$RES" "$OUT" | tee -a "$OUT/estado.txt"
 
-# Capturas que las propias pruebas guardan cuando una falla.
+# Lo que las propias pruebas dejan para revisar: capturas de las que fallan, imágenes preparadas
+# para tinta por el motor real y sus tiempos.
 EXTRA=app/build/outputs/connected_android_test_additional_output
 if [ -d "$EXTRA" ]; then
-  find "$EXTRA" -type f -name "*.png" -exec cp {} "$OUT/" \;
+  find "$EXTRA" -type f \( -name "*.png" -o -name "*.txt" \) -exec cp {} "$OUT/" \;
 fi
 # Del registro de Gradle basta el final; el completo ocupa demasiado.
 tail -n 400 "$OUT/gradle.log" > "$OUT/gradle-final.log"
