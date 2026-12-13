@@ -4,8 +4,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.media.ExifInterface
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.cuadrosvivos.ai.Assistant
@@ -674,6 +676,43 @@ class DecoradorTest {
         preview.bitmap.recycle()
         full.bitmap.recycle()
         small.recycle()
+    }
+
+    @Test
+    fun unaFotoGuardadaTumbadaSePreparaDerecha() {
+        // La misma pintura como la guarda una cámara: apaisada y con la etiqueta de que hay que girarla.
+        val bytes = Demo.scroll(1400, 2600)
+        val upright = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        val turn = Matrix()
+        turn.postRotate(-90f)
+        val lying = Bitmap.createBitmap(upright, 0, 0, upright.width, upright.height, turn, true)
+        val out = ByteArrayOutputStream()
+        lying.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        upright.recycle()
+        lying.recycle()
+        val file = Lab.archivo("tumbada.jpg", out.toByteArray())
+        val exif = ExifInterface(file.path)
+        exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_ROTATE_90.toString())
+        exif.saveAttributes()
+        assertEquals("Cuenta como vertical", Pair(1400, 2600), Renderer.bounds(file))
+
+        val scan = examen(file)
+        cerca("Recorte ${scan.box} · izquierda", 0.20f, scan.box.left, 0.02f)
+        cerca("Recorte ${scan.box} · arriba", 0.16f, scan.box.top, 0.02f)
+        cerca("Recorte ${scan.box} · derecha", 0.80f, scan.box.right, 0.02f)
+        cerca("Recorte ${scan.box} · abajo", 0.80f, scan.box.bottom, 0.02f)
+
+        val spec = InkSpec()
+        val result = Ink.render(file, scan, spec, 540, 765, true) ?: throw AssertionError("No se pudo preparar")
+        val place = Ink.layout(scan, spec, 540, 765)
+        var m = mezcla(result.bitmap, place, 0.70f, 0.62f, 0.95f, 0.78f)
+        assertTrue("Papel limpio: blanco ${m[1]}", m[1] >= 0.99f)
+        m = mezcla(result.bitmap, place, 0.243f, 0.54f, 0.263f, 0.56f)
+        assertTrue("El tronco está donde debe: negro ${m[0]}", m[0] >= 0.9f)
+        m = mezcla(result.bitmap, place, 0.83f, 0.545f, 0.90f, 0.582f)
+        assertTrue("Y el sello también: rojo ${m[2]}", m[2] >= 0.5f)
+        assertEquals(0f, mezclaEn(result.bitmap, 0, 0, 540, 765)[3], 0f)
+        result.bitmap.recycle()
     }
 
     // ------------------------------------------------------------ Enviar lo preparado, tal cual

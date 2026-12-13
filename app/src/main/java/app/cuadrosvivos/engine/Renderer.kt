@@ -123,15 +123,20 @@ object Renderer {
                         decoder.recycle()
                     }
                 }
-            } catch (e: Exception) {
-                // Formato que no se deja decodificar por trozos: se abre entera, reducida.
+            } catch (e: Throwable) {
+                // Formato que no se deja decodificar por trozos (o que pide demasiada memoria
+                // al intentarlo, como algunos JPEG progresivos): se abre entera, reducida.
             }
         }
-        val whole = decode(file, sample) ?: return null
-        val left = (rect.left / sample).coerceIn(0, whole.width - 1)
-        val top = (rect.top / sample).coerceIn(0, whole.height - 1)
-        val width = (rect.width() / sample).coerceIn(1, whole.width - left)
-        val height = (rect.height() / sample).coerceIn(1, whole.height - top)
+        // Entera no se abre a más de unos 24 megapíxeles: si hace falta, se reduce más de lo pedido.
+        val size = bounds(file) ?: return null
+        var step = sample
+        while ((size.first / step).toLong() * (size.second / step) > 24_000_000L) step *= 2
+        val whole = decode(file, step) ?: return null
+        val left = (rect.left / step).coerceIn(0, whole.width - 1)
+        val top = (rect.top / step).coerceIn(0, whole.height - 1)
+        val width = (rect.width() / step).coerceIn(1, whole.width - left)
+        val height = (rect.height() / step).coerceIn(1, whole.height - top)
         val cut = Bitmap.createBitmap(whole, left, top, width, height)
         if (cut != whole) whole.recycle()
         return cut
