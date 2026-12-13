@@ -79,12 +79,16 @@ object Assistant {
         order
     }
 
+    /** Una imagen del historial de un cuadro: ya está compuesta a su medida y con su ajuste aplicado. */
+    private fun fromHistory(file: File): Boolean = file.path.contains("/history/")
+
     /**
-     * Imagen lista para ponerse en un cuadro. Una ya preparada para tinta va entera y sin ajuste
-     * de imagen, que es como se envía tal cual; las demás parten de su centro de interés.
+     * Imagen lista para ponerse en un cuadro. Una ya preparada para tinta, o una de las anteriores
+     * del cuadro, va entera y sin ajuste de imagen, que es como se envía tal cual; las demás
+     * parten de su centro de interés.
      */
     fun pendingOf(item: TrayItem, file: File): Pending {
-        return if (Ink.marked(file)) {
+        return if (Ink.marked(file) || fromHistory(file)) {
             Pending(item, file, 0.5f, 0.5f, 1f, null, Ink.NEUTRAL)
         } else {
             Pending(item, file, item.cx, item.cy, 1f)
@@ -413,6 +417,10 @@ object Assistant {
                 } else {
                     null
                 }
+                // Una de las anteriores de este cuadro ya es exactamente lo que se le envió: se reenvía
+                // el mismo fichero, sin componerla ni aplicarle el ajuste por segunda vez.
+                val size = if (whole && direct == null && fromHistory(p.file)) Renderer.bounds(p.file) else null
+                val past = size != null && size.first == frame.targetWidth && size.second == frame.targetHeight
                 if (direct != null) {
                     Store.log(
                         ctx,
@@ -420,6 +428,9 @@ object Assistant {
                             "(JPEG de calidad ${direct.second}, ${direct.first.size / 1024} KB)",
                     )
                     direct.first
+                } else if (past) {
+                    Store.log(ctx, "${frame.name}: imagen ya compuesta en un envío anterior; se reenvía tal cual")
+                    p.file.readBytes()
                 } else {
                     if (Ink.marked(p.file)) {
                         Store.log(
@@ -683,6 +694,7 @@ object Assistant {
         note.put("frame", frame.id)
         note.put("source", plain.take(160))
         note.put("gamma", full.gamma.toDouble())
+        note.put("blank", full.blank.toDouble())
         note.put("spec", spec.toJson())
         Ink.noteFile(file).writeText(note.toString())
         val secs = (System.currentTimeMillis() - started) / 100L / 10f

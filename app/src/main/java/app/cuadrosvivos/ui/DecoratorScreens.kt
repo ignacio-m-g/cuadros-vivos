@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -391,6 +392,21 @@ fun PrepDialog(
                     }
                 }
 
+                // Lo que ya hay preparado en los otros cuadros del mismo grupo, y el blanco que deja.
+                val pendingNow = Wall.pending
+                val siblings = remember(frame.id, pendingNow) {
+                    val out = ArrayList<String>()
+                    val group = config.groupOf(frame.id)
+                    if (group != null) {
+                        for (other in config.framesOf(group)) {
+                            if (other.id == frame.id) continue
+                            val prepared = pendingNow[other.id]?.file ?: continue
+                            val left = Ink.note(prepared)?.optDouble("blank", -1.0) ?: -1.0
+                            if (left >= 0.0) out.add("en ${other.name.ifBlank { "el otro cuadro" }}: ${(left * 100.0).roundToInt()} %")
+                        }
+                    }
+                    out
+                }
                 val examined = scan
                 if (editing != null) {
                     Text(
@@ -402,6 +418,8 @@ fun PrepDialog(
                     parts.add(if (spec.gamma > 0f) "Tinta ${decimals(usedGamma)}" else "Tinta ${decimals(usedGamma)} (automática)")
                     if (spec.mode == FrameGroup.MODE_INK && spec.seals) parts.add(if (seals == 1) "1 sello en rojo" else "$seals sellos en rojo")
                     parts.add("blanco a los lados: ${(blank * 100f).roundToInt()} %")
+                    // En un díptico conviene que a las dos obras les sobre un blanco parecido.
+                    parts.addAll(siblings)
                     val grow = Ink.layout(examined, spec, frame.targetWidth, frame.targetHeight)[4]
                     if (grow > 1.03f) {
                         val soft = if (grow > Ink.MAX_UPSCALE) " (poca resolución: saldrá blanda)" else ""
@@ -413,8 +431,10 @@ fun PrepDialog(
                     Text(problem, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
 
+                // Los controles ocupan lo justo para verse todos en un móvil alto; en uno bajo se desplazan.
+                val controlsMax = max(300, (LocalConfiguration.current.screenHeightDp * 0.38f).roundToInt()).dp
                 Column(
-                    Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                    Modifier.heightIn(max = controlsMax).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(

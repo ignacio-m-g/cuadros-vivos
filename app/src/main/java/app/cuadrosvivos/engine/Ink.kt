@@ -633,6 +633,9 @@ object Ink {
         val pad = max(1, w / 540)
         var stack = IntArray(4096)
         var found = 0
+        // Cajas de los sellos ya aceptados (x0, y0, x1, y1 de cada uno), para no contar dos veces
+        // los caracteres sueltos que van dentro de un sello de trazo.
+        var boxes = IntArray(64)
         for (y in y0 until y1) {
             for (x in x0 until x1) {
                 val start = y * w + x
@@ -676,6 +679,20 @@ object Ink {
                 val ratio = bw / bh.toFloat()
                 val compact = area >= 0.18f * bw * bh
                 if (area < minArea || max(bw, bh) > maxSide || min(bw, bh) < minSide || ratio < 0.3f || ratio > 3.3f || !compact) continue
+                var inner = false
+                for (k in 0 until found) {
+                    if (bx0 >= boxes[k * 4] - pad && by0 >= boxes[k * 4 + 1] - pad && bx1 <= boxes[k * 4 + 2] + pad && by1 <= boxes[k * 4 + 3] + pad) {
+                        inner = true
+                        break
+                    }
+                }
+                // Lo que cae dentro de un sello ya aceptado es parte de él y ya está marcado.
+                if (inner) continue
+                if (found * 4 + 4 > boxes.size) boxes = boxes.copyOf(boxes.size * 2)
+                boxes[found * 4] = bx0
+                boxes[found * 4 + 1] = by0
+                boxes[found * 4 + 2] = bx1
+                boxes[found * 4 + 3] = by1
                 found++
                 for (yy in max(y0, by0 - pad)..min(y1 - 1, by1 + pad)) {
                     for (xx in max(x0, bx0 - pad)..min(x1 - 1, bx1 + pad)) {

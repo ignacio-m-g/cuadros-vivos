@@ -521,7 +521,7 @@ class DecoradorTest {
         assertTrue("Sello lleno: rojo ${m[2]}, negro ${m[0]}", m[2] >= 0.6f && m[0] < 0.02f)
         m = mezcla(bitmap, place, 0.083f, 0.054f, 0.159f, 0.092f)
         assertTrue("Sello de trazo: rojo ${m[2]}, negro ${m[0]}", m[2] >= 0.15f && m[0] < 0.02f)
-        assertTrue("Sellos contados: ${result.seals}", result.seals >= 2)
+        assertEquals("Sellos contados (los caracteres de dentro de un sello no cuentan aparte)", 2, result.seals)
         // La mancha rosada no es un sello: ni rojo ni puntos.
         m = mezcla(bitmap, place, 0.62f, 0.82f, 0.74f, 0.86f)
         assertEquals("La mancha rosada no sale en rojo", 0f, m[2], 0f)
@@ -697,6 +697,8 @@ class DecoradorTest {
         assertEquals("izq", note?.optString("frame"))
         assertEquals(FrameGroup.MODE_INK, note?.optString("mode"))
         assertEquals(1.0, note?.optJSONObject("spec")?.optDouble("ax") ?: -1.0, 0.001)
+        val blank = note?.optDouble("blank", -1.0) ?: -1.0
+        assertTrue("Blanco anotado: $blank", blank > 0.2 && blank < 0.45)
         assertTrue(Ink.previewFile(made).exists())
         assertEquals(Ink.previewFile(made).path, item.thumb?.path)
         assertEquals(Pair(540, 765), Renderer.bounds(Ink.previewFile(made)))
@@ -838,6 +840,42 @@ class DecoradorTest {
         // En el cuadro izquierdo el blanco queda a la izquierda; en el derecho, a la derecha.
         Img.exigir("Izquierdo, borde exterior", Img.BLANCO, Img.color(izq.enPantalla(), 0.04f, 0.5f), 3)
         Img.exigir("Derecho, borde exterior", Img.BLANCO, Img.color(der.enPantalla(), 0.96f, 0.5f), 3)
+    }
+
+    @Test
+    fun unaImagenAnteriorDelCuadroSeReenviaTalCual() = runBlocking {
+        val cfg = Store.load(ctx)
+        val left = cfg.frames.first { it.id == "izq" }
+        val right = cfg.frames.first { it.id == "der" }
+        val small = cfg.frames.first { it.id == "peq" }
+        val source = Lab.archivo("foto.jpg", Img.franjas(1080, 1530, Pair(0.5f, Img.ROJO), Pair(1f, Img.AZUL)))
+        Assistant.send(ctx, listOf(Pair(left, Pending(bandeja(source, "Foto"), source, 0.5f, 0.5f, 1f)))) { }
+        val past = History.list(ctx, "izq").first()
+        val sent = past.readBytes()
+        assertArrayEquals(sent, izq.enPantalla())
+
+        // Con un ajuste fuerte puesto, volver a poner la anterior no la retoca por segunda vez.
+        Looks.save(ctx, Look(1.8f, 1.4f, 0.2f))
+        val again = Assistant.pendingOf(bandeja(past, "Anterior"), past)
+        assertEquals(Ink.NEUTRAL, again.look)
+        var result = Assistant.send(ctx, listOf(Pair(left, again))) { }
+        assertEquals(listOf("izq"), result.second)
+        assertEquals(2, izq.uploads().size)
+        assertArrayEquals(sent, izq.enPantalla())
+        assertTrue(Lab.registro().contains("Marco grande Izq: imagen ya compuesta en un envío anterior; se reenvía tal cual"))
+
+        // En el otro cuadro grande, que mide lo mismo, llega igual; en el pequeño hay que recomponerla.
+        result = Assistant.send(
+            ctx,
+            listOf(
+                Pair(right, Assistant.pendingOf(bandeja(past, "Anterior"), past)),
+                Pair(small, Assistant.pendingOf(bandeja(past, "Anterior"), past)),
+            ),
+        ) { }
+        assertEquals(2, result.second.size)
+        assertArrayEquals(sent, der.enPantalla())
+        assertEquals(Pair(1200, 1600), Img.medida(peq.enPantalla()))
+        assertFalse(sent.contentEquals(peq.enPantalla()))
     }
 
     // ------------------------------------------------------------ Identificar

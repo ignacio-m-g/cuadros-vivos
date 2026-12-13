@@ -1023,7 +1023,12 @@ fun WallScreen(
             prepared = openedFile != null && Ink.marked(openedFile),
             onPrepare = {
                 openItem = null
-                val first = config.groups.firstOrNull { it.joint }?.let { config.framesOf(it).firstOrNull() } ?: config.ordered().firstOrNull()
+                // De partida, el primer cuadro del díptico (o tríptico) que aún no tenga nada pendiente:
+                // así, al preparar la segunda obra, ya sale elegido el cuadro que falta.
+                val together = config.groups.firstOrNull { it.joint }?.let { config.framesOf(it) } ?: emptyList()
+                val first = together.firstOrNull { !Wall.pending.containsKey(it.id) }
+                    ?: together.firstOrNull()
+                    ?: config.ordered().firstOrNull()
                 if (first != null) {
                     launchTask {
                         Wall.status = "Abriendo la imagen para prepararla…"
