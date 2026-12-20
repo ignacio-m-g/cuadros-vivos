@@ -244,13 +244,15 @@ object Assistant {
 
         // Revisión con IA: descarta cajas, pósters fotografiados, mockups... y da el centro de interés.
         var vets: List<Vet>? = null
+        val vetStart = System.currentTimeMillis()
         if (cfg.geminiKey.isNotBlank()) {
             progress("Revisando ${usable.size} candidatas con IA…")
             try {
                 val jpegs = usable.map { Renderer.smallJpeg(it.second, 512) ?: ByteArray(0) }
                 if (jpegs.all { it.isNotEmpty() }) vets = Gemini.vetImages(cfg, order.query, jpegs)
             } catch (e: Exception) {
-                Store.log(ctx, "Revisión con IA falló (${e.message}); se usan los resultados sin revisar")
+                val secs = (System.currentTimeMillis() - vetStart) / 1000L
+                Store.log(ctx, "Revisión con IA falló a los $secs s (${e.message}); se usan los resultados sin revisar")
             }
         }
 
@@ -271,7 +273,10 @@ object Assistant {
             Triple(item, vet.score, i)
         }
         val good = scored.count { it.first.ok }
-        if (vets != null) Store.log(ctx, "Revisión con IA: $good de ${scored.size} válidas")
+        if (vets != null) {
+            val secs = (System.currentTimeMillis() - vetStart) / 1000L
+            Store.log(ctx, "Revisión con IA: $good de ${scored.size} válidas ($secs s)")
+        }
         // Válidas primero; dentro de cada grupo, mejor nota y después mejor resolución/proporción.
         return scored.sortedWith(
             compareByDescending<Triple<TrayItem, Int, Int>> { it.first.ok }

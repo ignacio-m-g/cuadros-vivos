@@ -231,8 +231,21 @@ class FlujoTest {
         assertEquals(1, nube.count("revision"))
         assertEquals("revision:10", nube.last("revision").note)
         assertTrue((nube.last("revision").query["text"] ?: "").contains("dune official poster"))
-        assertTrue(Lab.registro().contains("Revisión con IA: 9 de 10 válidas"))
+        assertTrue(Lab.registro().contains("Revisión con IA: 9 de 10 válidas ("))
         assertTrue(said.contains("Buscando «dune official poster»…"))
+    }
+
+    @Test
+    fun unaRevisionQueTardaMasDeDiezSegundosNoSeDaPorPerdida(): Unit = runBlocking {
+        // Lo que pasaba con los cuadros de verdad: Gemini tarda en contestar con doce imágenes y
+        // la revisión se cortaba siempre a los 10 s («timeout»).
+        nube.results = diezPosters()
+        nube.verdicts = listOf(Veredicto(false, 2))
+        nube.reviewDelayMs = 13_000L
+        val items = Assistant.gather(ctx, Order("search", "dune official poster", "", listOf(0, 1))) { }
+        assertFalse(Lab.registro(), Lab.registro().contains("Revisión con IA falló"))
+        assertTrue(Lab.registro().contains("Revisión con IA: 9 de 10 válidas ("))
+        assertFalse("La que el revisor descarta queda al final", items.last().ok)
     }
 
     @Test

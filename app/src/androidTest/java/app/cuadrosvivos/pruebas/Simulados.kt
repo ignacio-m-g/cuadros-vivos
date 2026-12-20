@@ -30,6 +30,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.TimeUnit
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
@@ -709,6 +710,10 @@ class FakeCloud {
     @Volatile
     var textStatus: Int = 200
 
+    /** Lo que tarda el revisor en empezar a contestar, como Gemini con muchas imágenes. */
+    @Volatile
+    var reviewDelayMs: Long = 0L
+
     /** Veredictos del revisor, por posición; null: todas válidas con nota 5. */
     @Volatile
     var verdicts: List<Veredicto>? = null
@@ -853,7 +858,9 @@ class FakeCloud {
                 val v = given?.getOrNull(i) ?: Veredicto(true, 5)
                 arr.put(JSONObject().put("i", i).put("ok", v.ok).put("score", v.score).put("cx", v.cx.toDouble()).put("cy", v.cy.toDouble()))
             }
-            return answer(JSONObject().put("text", arr.toString()))
+            val reply = answer(JSONObject().put("text", arr.toString()))
+            if (reviewDelayMs > 0) reply.setHeadersDelay(reviewDelayMs, TimeUnit.MILLISECONDS)
+            return reply
         }
 
         note(request, path, "orden", body, extra)

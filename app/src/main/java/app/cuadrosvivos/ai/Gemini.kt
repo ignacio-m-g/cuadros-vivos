@@ -39,13 +39,20 @@ object Gemini {
     var baseUrl: String = DEFAULT_BASE_URL
 
     // Interpretar debe ser rápido: si tarda más, se corta y se usa el intérprete local.
+    // OkHttp corta por su cuenta si no llega nada en 10 s (lectura y escritura), aunque el
+    // límite total sea mayor; por eso cada cliente fija también esos dos tiempos.
     private val textHttp = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    // Revisar una docena de imágenes: Gemini puede tardar más de 10 s en empezar a contestar.
     private val visionHttp = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
         .callTimeout(60, TimeUnit.SECONDS)
         .build()
 
