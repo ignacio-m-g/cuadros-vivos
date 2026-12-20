@@ -67,7 +67,7 @@ object Assistant {
         val cfg = Store.load(ctx)
         if (cfg.frames.isEmpty()) throw IOException("Primero da de alta los cuadros")
         val started = System.currentTimeMillis()
-        val order = try {
+        val parsed = try {
             if (cfg.geminiKey.isBlank()) throw IOException("sin clave de Gemini")
             Gemini.parseOrder(cfg, spoken)
         } catch (e: Exception) {
@@ -75,10 +75,34 @@ object Assistant {
             Store.log(ctx, "Intérprete IA falló (${e.message}); se usa el intérprete local")
             Gemini.parseLocally(cfg, spoken)
         }
+        val order = aimed(cfg, spoken, parsed)
         val what = if (order.mode == "search") "buscar «${order.query}»" else "generar"
         val secs = (System.currentTimeMillis() - started) / 1000
         Store.log(ctx, "Orden: «$spoken» → $what en ${order.frames.size} cuadro(s) ($secs s)")
         order
+    }
+
+    private fun plainText(text: String): String =
+        java.text.Normalizer.normalize(text.lowercase(), java.text.Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")
+
+    /**
+     * Cuadros a los que va una orden que no dice ninguno. Si hay cuadros unidos en Casa (el
+     * díptico), van ahí y no a todos; para todos hay que decirlo («en todos los cuadros»).
+     */
+    fun aimed(cfg: Config, spoken: String, order: Order): Order {
+        if (order.frames.size < cfg.frames.size) return order
+        val text = plainText(spoken)
+        val words = listOf(
+            "todos", "todas", "cada", "cuadros", "marcos", "ambos", "los dos", "los tres", "izquierd", "derech",
+            "pequen", "grande", "centr",
+        )
+        if (words.any { text.contains(it) }) return order
+        val names = cfg.frames.map { it.name } + cfg.rooms.map { it.name } + cfg.walls.map { it.name }
+        if (names.any { it.isNotBlank() && text.contains(plainText(it)) }) return order
+        val group = cfg.groups.firstOrNull { it.joint } ?: return order
+        val members = cfg.framesOf(group).map { f -> cfg.frames.indexOfFirst { it.id == f.id } }.filter { it >= 0 }
+        if (members.isEmpty() || members.size >= cfg.frames.size) return order
+        return order.copy(frames = members)
     }
 
     /** Una imagen del historial de un cuadro: ya está compuesta a su medida y con su ajuste aplicado. */
@@ -285,15 +309,42 @@ object Assistant {
         ).map { it.first }
     }
 
+    /** Motivo del último fallo de ensureFull, para decírselo al usuario. */
+    @Volatile
+    var lastProblem: String = ""
+        private set
+
     /** Fichero completo de una imagen de la bandeja; lo descarga si todavía no está. */
     suspend fun ensureFull(ctx: Context, item: TrayItem, frame: Frame): File? = withContext(Dispatchers.IO) {
+        lastProblem = ""
         val ready = item.full
         if (ready != null && ready.exists()) {
             ready
         } else {
             val candidate = item.candidate
-            if (candidate == null) null else ImageSearch.download(ctx, candidate, frame.targetWidth, frame.targetHeight)
+            if (candidate == null) {
+                lastProblem = "la imagen ya no está en el móvil"
+                null
+            } else {
+                val got = ImageSearch.fetchFull(ctx, candidate, frame.targetWidth, frame.targetHeight)
+                if (got.first == null) {
+                    lastProblem = got.second
+                    val host = try {
+                        java.net.URI(candidate.url).host ?: candidate.url.take(60)
+                    } catch (e: Exception) {
+                        candidate.url.take(60)
+                    }
+                    Store.log(ctx, "No se pudo descargar la imagen de $host: ${got.second}")
+                }
+                got.first
+            }
         }
+    }
+
+    /** Frase para el usuario cuando no se ha podido descargar una imagen. */
+    fun downloadFailure(): String {
+        val why = lastProblem
+        return if (why.isBlank()) "No se pudo descargar esa imagen; prueba con otra." else "No se pudo descargar esa imagen: $why. Prueba con otra."
     }
 
     /**

@@ -702,6 +702,12 @@ class FakeCloud {
     /** Claves de imágenes cuya descarga completa falla (web caída). */
     val broken: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+    /** Imágenes protegidas contra enlaces directos: sin Referer o sin pinta de navegador, HTTP 403. */
+    val hotlinked: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Imágenes cuya dirección devuelve una página web en vez de la imagen. */
+    val pages: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     /** Respuesta de Gemini al interpretar una orden. */
     @Volatile
     var order: String = "{\"mode\":\"search\",\"query\":\"dune official poster\",\"prompt\":\"\",\"frames\":[0,1],\"split\":false}"
@@ -922,6 +928,16 @@ class FakeCloud {
             note(request, path, "descarga", null, mapOf("image" to key))
             val bytes = images[key]
             if (bytes == null || broken.contains(key)) return MockResponse().setResponseCode(404).setBody("no existe")
+            if (pages.contains(key)) {
+                return MockResponse().setResponseCode(200).setHeader("Content-Type", "text/html; charset=utf-8")
+                    .setBody("<html><body>Inicia sesión para ver la imagen</body></html>")
+            }
+            if (hotlinked.contains(key)) {
+                val agent = request.getHeader("User-Agent") ?: ""
+                if (request.getHeader("Referer").isNullOrBlank() || !agent.startsWith("Mozilla/5.0")) {
+                    return MockResponse().setResponseCode(403).setBody("hotlinking no permitido")
+                }
+            }
             return bytesResponse(bytes, "image/jpeg")
         }
 

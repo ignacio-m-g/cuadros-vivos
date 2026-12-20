@@ -467,7 +467,8 @@ fun WallScreen(
             Wall.status = "Preparando imagen para ${frame.name}…"
             val file = Assistant.ensureFull(ctx, item, frame)
             if (file == null) {
-                Wall.status = "No se pudo descargar esa imagen; prueba con otra."
+                Wall.error = true
+                Wall.status = Assistant.downloadFailure()
             } else {
                 val ready = item.copy(full = file)
                 Wall.results = Wall.results.map { if (it.id == ready.id) ready else it }
@@ -1039,7 +1040,7 @@ fun WallScreen(
                         val file = Assistant.ensureFull(ctx, opened, first)
                         if (file == null) {
                             Wall.error = true
-                            Wall.status = "No se pudo descargar esa imagen; prueba con otra."
+                            Wall.status = Assistant.downloadFailure()
                         } else {
                             Wall.status = ""
                             prep = PrepTarget(opened.copy(full = file), file, first)
@@ -1057,7 +1058,7 @@ fun WallScreen(
                         val parts = if (file != null) Assistant.splitPendings(config, opened, file, pair.first, pair.second, withGap) else null
                         if (file == null) {
                             Wall.error = true
-                            Wall.status = "No se pudo descargar esa imagen; prueba con otra."
+                            Wall.status = Assistant.downloadFailure()
                         } else if (parts == null) {
                             Wall.error = true
                             Wall.status = "Esa imagen no es lo bastante apaisada para repartirla entre dos cuadros."

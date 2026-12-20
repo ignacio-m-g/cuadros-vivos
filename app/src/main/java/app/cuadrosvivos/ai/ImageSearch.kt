@@ -133,17 +133,43 @@ object ImageSearch {
             }
     }
 
-    private fun fetchTo(url: String, file: File): Boolean {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android) CuadrosVivos/0.9")
-            .build()
-        http.newCall(req).execute().use { resp ->
-            val body = resp.body
-            if (!resp.isSuccessful || body == null || body.contentLength() > MAX_BYTES) return false
-            body.byteStream().use { input -> file.outputStream().use { input.copyTo(it) } }
-            return true
+    /** Las webs suelen negar las imágenes a lo que no parece un navegador. */
+    private const val BROWSER_AGENT =
+        "Mozilla/5.0 (Linux; Android 15; Pixel) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
+
+    /**
+     * Descarga url en file. Devuelve "" si ha ido bien o el motivo del fallo. Si la web la niega
+     * (protección contra enlaces directos), lo intenta otra vez como si viniera de la propia web.
+     */
+    private fun fetchTo(url: String, file: File): String {
+        var why = ""
+        for (attempt in 0 until 2) {
+            val builder = Request.Builder()
+                .url(url)
+                .header("User-Agent", BROWSER_AGENT)
+                .header("Accept", "image/jpeg,image/png,image/webp,image/*;q=0.8,*/*;q=0.5")
+            if (attempt == 1) {
+                val u = url.toHttpUrl()
+                builder.header("Referer", "${u.scheme}://${u.host}/")
+            }
+            why = http.newCall(builder.build()).execute().use { resp ->
+                val body = resp.body
+                val type = resp.header("Content-Type") ?: ""
+                when {
+                    !resp.isSuccessful -> "la web contesta HTTP ${resp.code}"
+                    body == null -> "la web no devuelve nada"
+                    body.contentLength() > MAX_BYTES -> "pesa más de ${MAX_BYTES / (1024 * 1024)} MB"
+                    type.startsWith("text/") -> "la web devuelve una página, no la imagen"
+                    else -> {
+                        body.byteStream().use { input -> file.outputStream().use { input.copyTo(it) } }
+                        ""
+                    }
+                }
+            }
+            if (why.isEmpty()) return ""
+            if (!why.contains("HTTP 40")) return why
         }
+        return why
     }
 
     /** Miniatura del resultado, para enseñarla en la bandeja y pasarla al revisor. */
@@ -151,7 +177,7 @@ object ImageSearch {
         if (!candidate.thumbUrl.startsWith("http")) return null
         return try {
             val file = File(ctx.cacheDir, "th_${System.nanoTime()}.img")
-            if (fetchTo(candidate.thumbUrl, file) && Renderer.bounds(file) != null) {
+            if (fetchTo(candidate.thumbUrl, file).isEmpty() && Renderer.bounds(file) != null) {
                 file
             } else {
                 file.delete()
@@ -163,18 +189,29 @@ object ImageSearch {
     }
 
     /** Imagen completa; se comprueba que es decodificable y con resolución suficiente. */
-    fun download(ctx: Context, candidate: Candidate, targetW: Int, targetH: Int): File? {
-        return try {
-            val file = File(ctx.cacheDir, "cand_${System.nanoTime()}.img")
-            val size = if (fetchTo(candidate.url, file)) Renderer.bounds(file) else null
-            if (size != null && coverage(size.first, size.second, targetW, targetH) >= MIN_COVERAGE) {
-                file
+    fun download(ctx: Context, candidate: Candidate, targetW: Int, targetH: Int): File? = fetchFull(ctx, candidate, targetW, targetH).first
+
+    /** Como download, pero con el motivo si no se ha podido (vacío si ha ido bien). */
+    fun fetchFull(ctx: Context, candidate: Candidate, targetW: Int, targetH: Int): Pair<File?, String> {
+        val file = File(ctx.cacheDir, "cand_${System.nanoTime()}.img")
+        val why = try {
+            val failed = fetchTo(candidate.url, file)
+            if (failed.isNotEmpty()) {
+                failed
             } else {
-                file.delete()
-                null
+                val size = Renderer.bounds(file)
+                when {
+                    size == null -> "lo descargado no es una imagen que el móvil sepa leer (${file.length() / 1024} KB)"
+                    coverage(size.first, size.second, targetW, targetH) < MIN_COVERAGE ->
+                        "es de ${size.first}x${size.second}, mucho menor de lo que anunciaba la búsqueda"
+                    else -> ""
+                }
             }
         } catch (e: Exception) {
-            null
+            "no se pudo conectar (${e.message ?: e.javaClass.simpleName})"
         }
+        if (why.isEmpty()) return Pair(file, "")
+        file.delete()
+        return Pair(null, why)
     }
 }

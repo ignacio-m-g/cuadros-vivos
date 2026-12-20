@@ -413,6 +413,23 @@ class DecoradorTest {
     }
 
     @Test
+    fun unaOrdenQueNoDiceCuadrosVaAlDipticoYNoATodos() = runBlocking {
+        casa()
+        // El intérprete, si no se dice ningún cuadro, los pone todos.
+        nube.order = "{\"mode\":\"search\",\"query\":\"Dune official poster\",\"prompt\":\"\",\"frames\":[0,1,2],\"split\":false}"
+        val ids = { o: app.cuadrosvivos.ai.Order -> o.frames.map { Store.load(ctx).frames[it].id } }
+        assertEquals(listOf("izq", "der"), ids(Assistant.interpret(ctx, "dune")))
+        assertTrue(Lab.registro().contains("→ buscar «Dune official poster» en 2 cuadro(s)"))
+        // Diciendo todos, o nombrando uno que no es del díptico, van todos los que diga el intérprete.
+        assertEquals(listOf("izq", "der", "peq"), ids(Assistant.interpret(ctx, "dune en todos los cuadros")))
+        assertEquals(listOf("izq", "der", "peq"), ids(Assistant.interpret(ctx, "dune, también en el pequeño")))
+        assertEquals(listOf("izq", "der", "peq"), ids(Assistant.interpret(ctx, "dune en el despacho y el salón")))
+        // Si el intérprete ya ha elegido, no se toca.
+        nube.order = "{\"mode\":\"search\",\"query\":\"x\",\"prompt\":\"\",\"frames\":[2],\"split\":false}"
+        assertEquals(listOf("peq"), ids(Assistant.interpret(ctx, "algo")))
+    }
+
+    @Test
     fun unaEscenaDeUnGrupoSigueLosPuestosNoLosCuadros() = runBlocking {
         var cfg = casa()
         val rojo = Lab.archivo("rojo.jpg", Img.liso(1080, 1530, Img.ROJO))

@@ -362,6 +362,35 @@ class FlujoTest {
         assertEquals("p2", clave(pend["der"]!!.item))
     }
 
+    @Test
+    fun unaWebQueNiegaLosEnlacesDirectosSeDescargaIgualYSiNoSeDiceElMotivo(): Unit = runBlocking {
+        nube.results = diezPosters()
+        nube.hotlinked.add("p0")
+        nube.pages.add("p1")
+        val items = Assistant.gather(ctx, Order("search", "dune", "", listOf(0))) { }
+        val frame = cuadros.first { it.id == "izq" }
+
+        // Protegida contra enlaces directos: al segundo intento, como si viniera de la propia web, llega.
+        val first = Assistant.ensureFull(ctx, items.first { clave(it) == "p0" }, frame)
+        assertNotNull("La protegida debía descargarse", first)
+        assertEquals(Pair(1080, 1530), Renderer.bounds(first!!))
+        assertEquals("", Assistant.lastProblem)
+
+        // La que devuelve una página: no se puede, y se dice por qué, en pantalla y en el registro.
+        val second = Assistant.ensureFull(ctx, items.first { clave(it) == "p1" }, frame)
+        assertNull(second)
+        assertEquals(
+            "No se pudo descargar esa imagen: la web devuelve una página, no la imagen. Prueba con otra.",
+            Assistant.downloadFailure(),
+        )
+        assertTrue(Lab.registro(), Lab.registro().contains("No se pudo descargar la imagen de 127.0.0.1: la web devuelve una página, no la imagen"))
+
+        // Una caída dice el código que contestó la web.
+        nube.broken.add("p2")
+        assertNull(Assistant.ensureFull(ctx, items.first { clave(it) == "p2" }, frame))
+        assertTrue(Assistant.downloadFailure(), Assistant.downloadFailure().contains("la web contesta HTTP 404"))
+    }
+
     // ------------------------------------------------------------ Enviar
 
     /** Vuelve a dar de alta los tres cuadros simulados, ahora con Bluetooth, y los deja dormidos. */
