@@ -503,7 +503,8 @@ fun WallScreen(
                     val items = Assistant.gather(ctx, order) { Wall.status = it }
                     Wall.results = items
                     Wall.segment = 0
-                    val auto = Assistant.autoAssign(ctx, order, items) { Wall.status = it }
+                    // Si la orden no dice cuadros, no se rellena ninguno: se arrastran a mano.
+                    val auto = if (order.chosen) Assistant.autoAssign(ctx, order, items) { Wall.status = it } else emptyMap()
                     Wall.pending = Wall.pending + auto
                     Wall.results = items.map { i -> auto.values.firstOrNull { it.item.id == i.id }?.item ?: i }
                     // El resto de candidatas se bajan en segundo plano para verlas nítidas en el carrusel.
@@ -520,7 +521,9 @@ fun WallScreen(
                             }
                         }
                     }
-                    Wall.status = if (auto.isEmpty()) {
+                    Wall.status = if (!order.chosen) {
+                        "Resultados listos. Arrastra a cada cuadro la que quieras (o di «en los dos grandes» para que los rellene)."
+                    } else if (auto.isEmpty()) {
                         "Arrastra una imagen a un cuadro."
                     } else {
                         "Propuesta lista. Arrastra otra imagen si prefieres, toca un cuadro para encuadrar y pulsa Enviar."

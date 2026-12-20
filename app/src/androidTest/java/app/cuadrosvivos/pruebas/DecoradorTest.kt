@@ -413,20 +413,26 @@ class DecoradorTest {
     }
 
     @Test
-    fun unaOrdenQueNoDiceCuadrosVaAlDipticoYNoATodos() = runBlocking {
+    fun unaOrdenQueNoDiceCuadrosNoRellenaNinguno() = runBlocking {
         casa()
         // El intérprete, si no se dice ningún cuadro, los pone todos.
         nube.order = "{\"mode\":\"search\",\"query\":\"Dune official poster\",\"prompt\":\"\",\"frames\":[0,1,2],\"split\":false}"
         val ids = { o: app.cuadrosvivos.ai.Order -> o.frames.map { Store.load(ctx).frames[it].id } }
-        assertEquals(listOf("izq", "der"), ids(Assistant.interpret(ctx, "dune")))
-        assertTrue(Lab.registro().contains("→ buscar «Dune official poster» en 2 cuadro(s)"))
-        // Diciendo todos, o nombrando uno que no es del díptico, van todos los que diga el intérprete.
-        assertEquals(listOf("izq", "der", "peq"), ids(Assistant.interpret(ctx, "dune en todos los cuadros")))
-        assertEquals(listOf("izq", "der", "peq"), ids(Assistant.interpret(ctx, "dune, también en el pequeño")))
-        assertEquals(listOf("izq", "der", "peq"), ids(Assistant.interpret(ctx, "dune en el despacho y el salón")))
-        // Si el intérprete ya ha elegido, no se toca.
+        val bare = Assistant.interpret(ctx, "dune")
+        assertFalse("Sin cuadros dichos no se rellena ninguno", bare.chosen)
+        assertEquals("La búsqueda se orienta al díptico", listOf("izq", "der"), ids(bare))
+        assertTrue(Lab.registro().contains("→ buscar «Dune official poster» sin cuadro indicado: se elige a mano"))
+        // Diciendo todos, o nombrando cuadros o habitaciones, se rellenan los que diga el intérprete.
+        for (said in listOf("dune en todos los cuadros", "dune, también en el pequeño", "dune en el despacho y el salón")) {
+            val o = Assistant.interpret(ctx, said)
+            assertTrue(said, o.chosen)
+            assertEquals(said, listOf("izq", "der", "peq"), ids(o))
+        }
+        // Si el intérprete ya ha elegido unos cuadros, no se toca.
         nube.order = "{\"mode\":\"search\",\"query\":\"x\",\"prompt\":\"\",\"frames\":[2],\"split\":false}"
-        assertEquals(listOf("peq"), ids(Assistant.interpret(ctx, "algo")))
+        val one = Assistant.interpret(ctx, "algo")
+        assertTrue(one.chosen)
+        assertEquals(listOf("peq"), ids(one))
     }
 
     @Test

@@ -78,7 +78,8 @@ object Assistant {
         val order = aimed(cfg, spoken, parsed)
         val what = if (order.mode == "search") "buscar «${order.query}»" else "generar"
         val secs = (System.currentTimeMillis() - started) / 1000
-        Store.log(ctx, "Orden: «$spoken» → $what en ${order.frames.size} cuadro(s) ($secs s)")
+        val where = if (order.chosen) "en ${order.frames.size} cuadro(s)" else "sin cuadro indicado: se elige a mano"
+        Store.log(ctx, "Orden: «$spoken» → $what $where ($secs s)")
         order
     }
 
@@ -86,8 +87,9 @@ object Assistant {
         java.text.Normalizer.normalize(text.lowercase(), java.text.Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")
 
     /**
-     * Cuadros a los que va una orden que no dice ninguno. Si hay cuadros unidos en Casa (el
-     * díptico), van ahí y no a todos; para todos hay que decirlo («en todos los cuadros»).
+     * Una orden que no dice a qué cuadros va («dune»): no se pone en ninguno, se enseñan los
+     * resultados para arrastrarlos. La búsqueda se orienta al díptico de Casa si lo hay. Para
+     * rellenarlos hay que decirlo («en todos los cuadros», «en los del salón», «en el pequeño»).
      */
     fun aimed(cfg: Config, spoken: String, order: Order): Order {
         if (order.frames.size < cfg.frames.size) return order
@@ -99,10 +101,13 @@ object Assistant {
         if (words.any { text.contains(it) }) return order
         val names = cfg.frames.map { it.name } + cfg.rooms.map { it.name } + cfg.walls.map { it.name }
         if (names.any { it.isNotBlank() && text.contains(plainText(it)) }) return order
-        val group = cfg.groups.firstOrNull { it.joint } ?: return order
-        val members = cfg.framesOf(group).map { f -> cfg.frames.indexOfFirst { it.id == f.id } }.filter { it >= 0 }
-        if (members.isEmpty() || members.size >= cfg.frames.size) return order
-        return order.copy(frames = members)
+        val group = cfg.groups.firstOrNull { it.joint }
+        val members = if (group == null) {
+            emptyList()
+        } else {
+            cfg.framesOf(group).map { f -> cfg.frames.indexOfFirst { it.id == f.id } }.filter { it >= 0 }
+        }
+        return order.copy(frames = members.ifEmpty { order.frames }, chosen = false)
     }
 
     /** Una imagen del historial de un cuadro: ya está compuesta a su medida y con su ajuste aplicado. */

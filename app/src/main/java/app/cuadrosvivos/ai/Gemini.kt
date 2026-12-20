@@ -20,6 +20,11 @@ data class Order(
     val frames: List<Int>,
     /** Repartir una sola imagen apaisada entre dos cuadros contiguos. */
     val split: Boolean = false,
+    /**
+     * La orden dice a qué cuadros va. Si no lo dice, frames solo orienta la búsqueda (tamaño y
+     * cuántas generar) y no se pone nada en los cuadros: se arrastra a mano.
+     */
+    val chosen: Boolean = true,
 )
 
 /** Veredicto del revisor sobre una candidata: si sirve como cuadro, nota y punto de interés. */

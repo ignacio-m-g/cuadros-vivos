@@ -160,7 +160,10 @@ class FlujoTest {
         assertEquals(listOf(1), Assistant.interpret(ctx, "algo").frames)
         // Sin indicar ninguno, van todos.
         nube.order = "{\"mode\":\"search\",\"query\":\"x\",\"prompt\":\"\",\"frames\":[]}"
-        assertEquals(listOf(0, 1, 2), Assistant.interpret(ctx, "algo").frames)
+        val loose = Assistant.interpret(ctx, "algo")
+        assertEquals(listOf(0, 1, 2), loose.frames)
+        assertFalse("Sin cuadros dichos, nada se rellena solo", loose.chosen)
+        assertTrue(Assistant.interpret(ctx, "algo en cada cuadro").chosen)
         // La respuesta puede venir envuelta en texto.
         nube.order = "Claro:\n```json\n{\"mode\":\"generate\",\"query\":\"\",\"prompt\":\"A red dragon\",\"frames\":[2],\"split\":false}\n```"
         val wrapped = Assistant.interpret(ctx, "un dragón rojo para el pequeño")
