@@ -519,7 +519,9 @@ class InterfazTest {
         compose.onNodeWithText("Limpiar").performClick()
 
         compose.onNode(hasSetTextAction()).performTextInput("genera un póster de cumpleaños con globos para el marco derecho")
-        compose.onNodeWithContentDescription("Enviar la petición").performClick()
+        // El teclado puede tardar en entregar el texto; hasta entonces el botón está desactivado.
+        esperar(10, "que el texto llegue a la petición") { Wall.text.endsWith("marco derecho") }
+        compose.onNodeWithContentDescription("Enviar la petición").assertIsEnabled().performClick()
         esperar(90, "que llegue la imagen generada") { Wall.results.size == 1 && terminado("Propuesta lista") }
 
         compose.onNodeWithText("Resultados (1)").assertIsDisplayed()

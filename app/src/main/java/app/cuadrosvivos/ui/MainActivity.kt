@@ -765,7 +765,7 @@ fun WallScreen(
                         val p = Wall.pending[f.id]
                         if (p != null) {
                             val before = used[p.item.id]
-                            val name = f.name.ifBlank { "cuadro" }
+                            val name = shortName(config, f)
                             used[p.item.id] = if (before == null) name else "$before, $name"
                         }
                     }

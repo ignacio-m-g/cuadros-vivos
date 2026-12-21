@@ -52,6 +52,22 @@ import kotlinx.coroutines.launch
 import kotlin.math.max
 import kotlin.math.min
 
+/**
+ * Nombre corto de un cuadro para etiquetas pequeñas: las últimas palabras que ya lo distinguen de
+ * los demás («Izq» por «Marco grande Izq»). Nunca una sola letra o cifra suelta.
+ */
+fun shortName(config: Config, frame: Frame): String {
+    val words = frame.name.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+    if (words.isEmpty()) return "cuadro"
+    val others = config.frames.filter { it.id != frame.id }.map { it.name.trim().lowercase() }
+    for (n in 1..words.size) {
+        val tail = words.takeLast(n).joinToString(" ")
+        if (tail.length < 3 && n < words.size) continue
+        if (others.none { it.endsWith(tail.lowercase()) }) return tail
+    }
+    return frame.name.trim()
+}
+
 /** Una zona de la pared: los cuadros de una misma pared, en orden, y cómo se llama. */
 class WallZone(val caption: String, val frames: List<Frame>)
 
@@ -218,7 +234,12 @@ private fun ZonePanel(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    if (waiting > 0) "$waiting pendiente(s)" else "${frames.size} cuadro(s)",
+                    when {
+                        waiting == 1 -> "1 pendiente"
+                        waiting > 1 -> "$waiting pendientes"
+                        frames.size == 1 -> "1 cuadro"
+                        else -> "${frames.size} cuadros"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = if (waiting > 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
