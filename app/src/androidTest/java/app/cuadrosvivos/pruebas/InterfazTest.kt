@@ -968,13 +968,19 @@ class InterfazTest {
     fun laParedAgrupaLosCuadrosPorHabitacionYLasEscenasLoRecuerdan() = prueba {
         abrir("home")
         esperar(10, "los rótulos de las habitaciones") { hay("Salón · díptico") }
-        compose.onNodeWithText("Despacho").assertIsDisplayed()
-        // El díptico va primero, de izquierda a derecha, y el del despacho después y más apartado.
+        // Cada zona es una página del carrusel: primero el díptico, de izquierda a derecha y a buen tamaño.
         val a = compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").fetchSemanticsNode().boundsInRoot
         val b = compose.onNodeWithContentDescription("Cuadro Marco grande Der").fetchSemanticsNode().boundsInRoot
-        val c = compose.onNodeWithContentDescription("Cuadro Cuadro pequeño").fetchSemanticsNode().boundsInRoot
-        assertTrue("Orden en la pared: $a, $b, $c", a.right <= b.left && b.right <= c.left)
-        assertTrue("Los del díptico van más juntos que los de paredes distintas", b.left - a.right < c.left - b.right)
+        assertTrue("Orden en la pared: $a, $b", a.right <= b.left)
+        val density = Lab.ctx.resources.displayMetrics.density
+        assertTrue("Cuadros grandes a la vista (${a.height / density} dp)", a.height / density >= 170f)
+        assertTrue(hayDescripcion("Zona 2: Despacho"))
+        // Deslizando se pasa a la zona siguiente, el despacho.
+        compose.onNodeWithTag("pared").performTouchInput { swipeLeft() }
+        esperar(5, "la zona del despacho") { seVe("Cuadro Cuadro pequeño") }
+        compose.onNodeWithText("Despacho").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Zona 1: Salón · díptico").performClick()
+        esperar(5, "vuelta al salón") { seVe("Cuadro Marco grande Der") }
 
         // Al guardar la escena se dice de dónde es, y queda ligada a ese grupo y a sus puestos.
         compose.onNodeWithText("Guardar escena").performClick()

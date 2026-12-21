@@ -676,101 +676,18 @@ fun WallScreen(
                 }
 
                 if (!searching) {
-                    // La pared: cada cuadro con lo que muestra o lo que tiene pendiente.
-                    Row(
-                        Modifier
-                            .padding(horizontal = 12.dp)
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(
-                                        MaterialTheme.colorScheme.surfaceContainerHigh,
-                                        MaterialTheme.colorScheme.surfaceContainerLow,
-                                    ),
-                                ),
-                            )
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 18.dp, vertical = 18.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.Bottom,
-                    ) {
-                        // Los cuadros salen en el orden de la casa: habitación a habitación y, en cada
-                        // pared, de izquierda a derecha. Los de un mismo grupo van más juntos.
-                        val order = config.ordered()
-                        val tallest = max(1, order.maxOfOrNull { it.targetHeight } ?: 1)
-                        val gapAfter = FloatArray(order.size)
-                        val clusters = ArrayList<ArrayList<Int>>()
-                        for (i in order.indices) {
-                            val here = order[i].id
-                            val before = if (i > 0) order[i - 1].id else null
-                            if (before == null || config.wallOf(before)?.id != config.wallOf(here)?.id) clusters.add(ArrayList())
-                            clusters[clusters.size - 1].add(i)
-                            if (i < order.size - 1) {
-                                val next = order[i + 1].id
-                                val group = config.groupOf(here)
-                                gapAfter[i] = when {
-                                    group != null && group.frames.contains(next) -> 8f
-                                    config.wallOf(here)?.id == config.wallOf(next)?.id -> 18f
-                                    else -> 30f
-                                }
-                            }
-                        }
-                        // Se reduce la escala hasta que todos los cuadros caben a lo ancho sin desplazar.
-                        val available = LocalConfiguration.current.screenWidthDp - 24f - 36f - gapAfter.sum()
-                        var wallScale = 1f
-                        for (pass in 0 until 4) {
-                            var needed = 0f
-                            for (f in order) {
-                                val h = (170f * f.targetHeight / tallest.toFloat()).coerceAtLeast(84f) * wallScale
-                                needed += max(h * f.targetWidth / f.targetHeight.toFloat(), 76f)
-                            }
-                            if (needed > available && needed > 0f) wallScale *= available / needed
-                        }
-                        clusters.forEachIndexed { clusterIndex, members ->
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                val caption = wallCaption(config, members.map { order[it].id })
-                                if (caption.isNotBlank()) {
-                                    var room = 0f
-                                    for (i in members) {
-                                        val f = order[i]
-                                        val h = (170f * f.targetHeight / tallest.toFloat()).coerceAtLeast(84f) * wallScale
-                                        room += max(h * f.targetWidth / f.targetHeight.toFloat(), 76f)
-                                        if (i != members[members.size - 1]) room += gapAfter[i]
-                                    }
-                                    Text(
-                                        caption,
-                                        modifier = Modifier.widthIn(max = room.dp).padding(bottom = 8.dp),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Row(verticalAlignment = Alignment.Bottom) {
-                                    for (i in members) {
-                                        val frame = order[i]
-                                        val relative = frame.targetHeight / tallest.toFloat()
-                                        val tileHeight = ((170f * relative).coerceAtLeast(84f) * wallScale).dp
-                                        val hovered = dragItem != null && frameBounds[frame.id]?.contains(dragPos) == true
-                                        FrameTile(
-                                            ctx = ctx,
-                                            frame = frame,
-                                            tileHeight = tileHeight,
-                                            pending = Wall.pending[frame.id],
-                                            highlighted = hovered,
-                                            active = Wall.activeFrames.contains(frame.id),
-                                            tick = Wall.tick,
-                                            onBounds = { frameBounds[frame.id] = it },
-                                            onTap = { sheetFrameId = frame.id },
-                                        )
-                                        if (i != members[members.size - 1]) Spacer(Modifier.width(gapAfter[i].dp))
-                                    }
-                                }
-                            }
-                            if (clusterIndex < clusters.size - 1) Spacer(Modifier.width(30.dp))
-                        }
-                    }
+                    // La pared: cada cuadro con lo que muestra o lo que tiene pendiente, por zonas.
+                    WallCarousel(
+                        ctx = ctx,
+                        config = config,
+                        pending = Wall.pending,
+                        active = Wall.activeFrames,
+                        tick = Wall.tick,
+                        dragging = dragItem != null,
+                        dragPos = dragPos,
+                        frameBounds = frameBounds,
+                        onTap = { sheetFrameId = it },
+                    )
                     SetupCard(config, onSettings)
                 }
 
