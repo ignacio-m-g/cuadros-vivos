@@ -839,7 +839,8 @@ class InterfazTest {
 
         // Pedir algo sin cuadros no se queda colgado: se explica qué falta.
         compose.onNode(hasSetTextAction()).performTextInput("un póster de Alien")
-        compose.onNodeWithContentDescription("Enviar la petición").performClick()
+        esperar(10, "que el texto llegue a la petición") { Wall.text == "un póster de Alien" }
+        compose.onNodeWithContentDescription("Enviar la petición").assertIsEnabled().performClick()
         esperar(30, "el aviso de que faltan los cuadros") { hay("Error: Primero da de alta los cuadros") && !Wall.busy }
         assertTrue(Wall.error)
 
@@ -1121,7 +1122,7 @@ class InterfazTest {
     @Test
     fun sePreparaUnaObraParaTintaYSeEnviaTalCual() = prueba {
         abrir("prep")
-        esperar(20, "el diálogo de preparar") { hay("Preparar para tinta") }
+        esperar(20, "el diálogo de preparar") { hay("Preparar para el panel") }
         esperar(90, "la vista previa") { compose.onAllNodesWithTag("vista-tinta").fetchSemanticsNodes(false).isNotEmpty() }
         esperar(30, "el resumen de la preparación") { hay("sellos en rojo", parcial = true) && hay("(automática)", parcial = true) }
         compose.onNodeWithText("Guardar y poner en Marco grande Izq").assertIsDisplayed()
@@ -1173,13 +1174,16 @@ class InterfazTest {
         esperar(30, "el diálogo de preparar") { hay("Guardar y poner en", parcial = true) }
         esperar(90, "la vista previa") { compose.onAllNodesWithTag("vista-tinta").fetchSemanticsNodes(false).isNotEmpty() }
         // Sin la casa dada de alta no hay centro de grupo: la obra va centrada.
-        // Un cuadro suelto empieza en Color fiel, y el póster tiene color: no hay aviso.
+        // Un cuadro suelto empieza en Color fiel: no hay aviso, y no se ofrecen los controles de la tinta.
         compose.onNodeWithText("Color fiel").assertIsSelected()
         assertFalse(hay("Esta imagen tiene color", parcial = true))
-        // Al elegir Tinta china se avisa de que perdería el color y aparecen sus controles.
+        assertTrue(hay("Avivar un 10 % (contraste y saturación)", parcial = true))
+        assertFalse(hay("Sellos en rojo", parcial = true))
+        // Al elegir Tinta china, el póster (en color) avisa de que lo perdería y aparecen sus controles.
         compose.onNodeWithText("Tinta china").performClick()
         esperar(5, "el aviso de color") { hay("Esta imagen tiene color: para conservarlo, elige «Color fiel».") }
         compose.onNodeWithText("Tinta china").assertIsSelected()
+        assertTrue(hay("Sellos en rojo", parcial = true))
         compose.onNodeWithText("Centrada").assertIsSelected()
 
         // Recorte a mano: aparece el editor y al terminar queda marcado.

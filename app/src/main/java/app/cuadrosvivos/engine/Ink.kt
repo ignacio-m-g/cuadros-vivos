@@ -851,12 +851,19 @@ object Ink {
                 val idx = y * w + x0 + k
                 val c = px[idx]
                 val e = (k + 1) * 3
-                val r = (lo[0] + ((c shr 16) and 255) * (hi[0] - lo[0]) / 255f + cur[e]).coerceIn(-40f, 295f)
-                val g = (lo[1] + ((c shr 8) and 255) * (hi[1] - lo[1]) / 255f + cur[e + 1]).coerceIn(-40f, 295f)
-                val b = (lo[2] + (c and 255) * (hi[2] - lo[2]) / 255f + cur[e + 2]).coerceIn(-40f, 295f)
+                val sr = (c shr 16) and 255
+                val sg = (c shr 8) and 255
+                val sb = c and 255
+                val r = (lo[0] + sr * (hi[0] - lo[0]) / 255f + cur[e]).coerceIn(-40f, 295f)
+                val g = (lo[1] + sg * (hi[1] - lo[1]) / 255f + cur[e + 1]).coerceIn(-40f, 295f)
+                val b = (lo[2] + sb * (hi[2] - lo[2]) / 255f + cur[e + 2]).coerceIn(-40f, 295f)
+                // Un punto casi gris se hace solo con negro y blanco: así los grises, las sombras y el
+                // cielo nublado no se llenan de puntos de colores.
+                val neutral = max(sr, max(sg, sb)) - min(sr, min(sg, sb)) < 24
+                val inks = if (neutral) 2 else SEEN_INKS.size
                 var best = 0
                 var bestD = Float.MAX_VALUE
-                for (i in SEEN_INKS.indices) {
+                for (i in 0 until inks) {
                     val ink = SEEN_INKS[i]
                     val dr = r - ink[0]
                     val dg = g - ink[1]
@@ -930,8 +937,10 @@ object Ink {
                 val r = (c shr 16) and 255
                 val g = (c shr 8) and 255
                 val b = c and 255
-                // El papel envejecido es beige pero poco saturado; un póster o una foto, no.
-                if (max(r, max(g, b)) - min(r, min(g, b)) > 70) vivid++
+                // Saturación relativa: el papel envejecido es beige pero apagado; un póster o una
+                // foto en color tienen zonas de color franco, aunque sean oscuras.
+                val top = max(r, max(g, b))
+                if (top > 40 && (top - min(r, min(g, b))) > top * 0.45f) vivid++
                 n++
                 x += stepX
             }
