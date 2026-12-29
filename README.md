@@ -92,6 +92,21 @@ reconoce por sus colores. Entre las anteriores de cada cuadro queda el PNG origi
 Si la imagen preparada se pone en un cuadro de otro tamaño, o se amplía a mano, se recompone como
 cualquier otra y se avisa.
 
+### Modos especiales para el panel
+
+«Preparar para el panel…» deja una imagen lista para el cuadro, a su resolución exacta:
+
+- **Color fiel** (fotos, pósters, cuadros en color): la app reparte cada punto entre las seis
+  tintas (tramado Floyd–Steinberg contra el aspecto aproximado de cada tinta), con un 10 % más de
+  contraste y saturación si se deja activado. Con el envío exacto llega punto por punto; a un
+  cuadro sin él se envía la versión sin tramar (`.ct`) y el cuadro trama.
+- **Tinta china** (pintura a tinta, caligrafía, sellos): papel a blanco, tinta en negro, sellos en rojo.
+- **Blanco y negro** (fotos en B/N, dibujos, grabados).
+
+En la biblioteca y en los resultados cada imagen lleva su resolución con un punto de color
+(verde: llena el cuadro más grande sin ampliar; ámbar: hasta ×1,5; rojo: más) y, si está
+preparada, su modo. Se puede filtrar por ambas cosas.
+
 ## Pruebas
 
 Batería de pruebas automáticas en `app/src/androidTest` (paquete `pruebas`). No necesitan ni los

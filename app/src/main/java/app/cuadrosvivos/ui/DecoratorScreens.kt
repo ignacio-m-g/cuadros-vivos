@@ -74,6 +74,7 @@ import app.cuadrosvivos.engine.Area
 import app.cuadrosvivos.engine.Ink
 import app.cuadrosvivos.engine.InkScan
 import app.cuadrosvivos.engine.InkSpec
+import app.cuadrosvivos.engine.Panel
 import app.cuadrosvivos.engine.Renderer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -118,11 +119,132 @@ fun wallCaption(config: Config, frameIds: List<String>): String {
 /** Punto de partida para preparar una obra para un cuadro: la paleta de su grupo y el lado hacia el que se apoya. */
 fun startSpec(config: Config, frame: Frame, base: InkSpec = InkSpec()): InkSpec {
     val group = config.groupOf(frame.id)
-    val mode = if (group != null && group.mode == FrameGroup.MODE_MONO) FrameGroup.MODE_MONO else FrameGroup.MODE_INK
+    // El modo que se usó la última vez en su grupo; un cuadro suelto empieza en color.
+    val mode = if (group != null && FrameGroup.MODES.contains(group.mode)) group.mode else FrameGroup.MODE_COLOR
     // En un díptico o un tríptico cada obra se pega al borde que da al centro del grupo.
     val side = config.centerSide(frame.id)
     val ax = if (side > 0) 1f else if (side < 0) 0f else 0.5f
-    return base.copy(mode = mode, ax = ax)
+    return withMode(base.copy(ax = ax), mode)
+}
+
+/**
+ * Cambia el modo con los valores de partida que le van: en color la imagen entera, sin buscar
+ * el papel de la obra ni dejar margen; en tinta y en blanco y negro, recorte de la obra y margen.
+ */
+fun withMode(spec: InkSpec, mode: String): InkSpec {
+    if (spec.mode == mode) return spec
+    return if (mode == FrameGroup.MODE_COLOR) {
+        spec.copy(mode = mode, autoCrop = false, crop = null, margin = 0f)
+    } else {
+        spec.copy(mode = mode, autoCrop = true, crop = null, margin = if (spec.isColor) 0.015f else spec.margin)
+    }
+}
+
+/** Los modos especiales, con lo que hace cada uno y para qué sirve, tal como se enseñan. */
+class ModeInfo(val mode: String, val title: String, val inks: List<Color>, val forWhat: String)
+
+val MODE_INFOS = listOf(
+    ModeInfo(
+        FrameGroup.MODE_COLOR, "Color fiel",
+        listOf(Color.Black, Color.White, Color(0xFFFFE000), Color(0xFFD42020), Color(0xFF2050C0), Color(0xFF209040)),
+        "Fotos, pósters y cuadros en color",
+    ),
+    ModeInfo(
+        FrameGroup.MODE_INK, "Tinta china",
+        listOf(Color.Black, Color.White, Color(0xFFD42020)),
+        "Pintura a tinta, caligrafía y sellos rojos",
+    ),
+    ModeInfo(
+        FrameGroup.MODE_MONO, "Blanco y negro",
+        listOf(Color.Black, Color.White),
+        "Fotos en B/N, dibujos y grabados",
+    ),
+)
+
+/**
+ * Botón de entrada a los modos especiales: se distingue de los demás y dice qué modos hay y que
+ * son para dejar la imagen lista para el panel.
+ */
+@Composable
+fun SpecialModesButton(enabled: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.secondaryContainer)
+            .clickable(enabled = enabled) { onClick() }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            for (row in MODE_INFOS.first().inks.chunked(3)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    for (ink in row) {
+                        androidx.compose.foundation.layout.Box(
+                            Modifier.width(9.dp).height(9.dp).clip(androidx.compose.foundation.shape.CircleShape).background(ink)
+                                .border(1.dp, Color(0x55000000), androidx.compose.foundation.shape.CircleShape),
+                        )
+                    }
+                }
+            }
+        }
+        Column(Modifier.weight(1f)) {
+            Text(
+                "Preparar para el panel…",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            Text(
+                MODE_INFOS.joinToString(" · ") { it.title },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+        }
+    }
+}
+
+/** Un modo, como tarjeta para elegirlo: sus tintas, su nombre y para qué sirve. */
+@Composable
+fun ModeCard(info: ModeInfo, chosen: Boolean, enabled: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val edge = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+    Column(
+        modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (chosen) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh)
+            .border(if (chosen) 2.dp else 1.dp, edge, RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled) { onClick() }
+            .semantics { selected = chosen }
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            for (ink in info.inks) {
+                androidx.compose.foundation.layout.Box(
+                    Modifier
+                        .width(10.dp)
+                        .height(10.dp)
+                        .clip(androidx.compose.foundation.shape.CircleShape)
+                        .background(ink)
+                        .border(1.dp, Color(0x55000000), androidx.compose.foundation.shape.CircleShape),
+                )
+            }
+        }
+        Text(
+            info.title,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (chosen) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+        )
+        Text(
+            info.forWhat,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            maxLines = 2,
+        )
+    }
 }
 
 private fun decimals(value: Float): String = "%.2f".format(value)
@@ -257,6 +379,8 @@ fun PrepDialog(
     var sized by remember { mutableStateOf(false) }
     // Recorte que se está ajustando a mano; null si no se está recortando.
     var draft by remember { mutableStateOf<Area?>(null) }
+    // La imagen tiene color: si el modo elegido no es Color fiel, se avisa.
+    var inColor by remember { mutableStateOf(false) }
 
     // Se abre una copia reducida de la imagen: de ella salen el examen y la vista previa.
     LaunchedEffect(file.path) {
@@ -270,6 +394,7 @@ fun PrepDialog(
         } else {
             dims = loaded.first
             small = loaded.second
+            inColor = withContext(Dispatchers.Default) { Ink.colorful(loaded.second) }
         }
     }
 
@@ -282,11 +407,16 @@ fun PrepDialog(
     }
 
     // Una obra mucho más estrecha que el panel se propone ampliada, enseñando su parte con más peso.
-    LaunchedEffect(scan, frame.id) {
+    // En color, la imagen llena el panel (se recorta lo que sobra); «Entera» la enseña completa.
+    LaunchedEffect(scan, frame.id, spec.mode) {
         val examined = scan ?: return@LaunchedEffect
         if (!sized) {
-            val proposal = Ink.fillProposal(examined, spec.copy(size = 1f), frame.targetWidth, frame.targetHeight)
-            spec = if (proposal != null) spec.copy(size = proposal.first, ay = proposal.second) else spec.copy(size = 1f, ay = 0.5f)
+            spec = if (spec.isColor) {
+                spec.copy(size = Ink.coverSize(examined, spec.copy(size = 1f), frame.targetWidth, frame.targetHeight), ay = 0.5f)
+            } else {
+                val proposal = Ink.fillProposal(examined, spec.copy(size = 1f), frame.targetWidth, frame.targetHeight)
+                if (proposal != null) spec.copy(size = proposal.first, ay = proposal.second) else spec.copy(size = 1f, ay = 0.5f)
+            }
         }
     }
 
@@ -334,15 +464,41 @@ fun PrepDialog(
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Preparar para tinta", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    Text("Preparar para el panel", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = onClose) { Text("Cancelar") }
                 }
-                Text(
-                    "Para pintura a tinta, grabados y caligrafía: deja el papel blanco, la tinta en negro y los sellos en rojo, " +
-                        "punto a punto, como lo pintará el panel. Una foto o un póster en color saldrán en blanco y negro: para eso no hace falta.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                // Los modos, como tres tarjetas: sus tintas, su nombre y para qué sirve cada uno.
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (info in MODE_INFOS) {
+                        ModeCard(info, spec.mode == info.mode, !saving, Modifier.weight(1f)) {
+                            draft = null
+                            sized = false
+                            spec = withMode(spec, info.mode)
+                        }
+                    }
+                }
+                val exactHere = frame.raw && Panel.rawFor(frame.targetWidth, frame.targetHeight)
+                val explain = when (spec.mode) {
+                    FrameGroup.MODE_COLOR ->
+                        "La app reparte cada punto entre las seis tintas del panel, en vez de dejárselo al cuadro. " +
+                            if (exactHere) {
+                                "Llega al cuadro punto por punto, tal cual se calcula aquí."
+                            } else {
+                                "Este cuadro no tiene el envío exacto: recibe la imagen ya avivada y recortada, y el tramado lo hace él."
+                            }
+                    FrameGroup.MODE_MONO ->
+                        "Solo negro y blanco, con el papel limpio y los grises hechos de puntos."
+                    else ->
+                        "Deja el papel blanco, la tinta en negro y los sellos en rojo. Una foto en color saldría en blanco y negro."
+                }
+                Text(explain, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (inColor && !spec.isColor) {
+                    Text(
+                        "Esta imagen tiene color: para conservarlo, elige «Color fiel».",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -421,7 +577,9 @@ fun PrepDialog(
                     )
                 } else if (examined != null && preview != null) {
                     val parts = ArrayList<String>()
-                    parts.add(if (spec.gamma > 0f) "Tinta ${decimals(usedGamma)}" else "Tinta ${decimals(usedGamma)} (automática)")
+                    if (!spec.isColor) {
+                        parts.add(if (spec.gamma > 0f) "Tinta ${decimals(usedGamma)}" else "Tinta ${decimals(usedGamma)} (automática)")
+                    }
                     if (spec.mode == FrameGroup.MODE_INK && spec.seals) parts.add(if (seals == 1) "1 sello en rojo" else "$seals sellos en rojo")
                     parts.add("blanco a los lados: ${(blank * 100f).roundToInt()} %")
                     // En un díptico conviene que a las dos obras les sobre un blanco parecido.
@@ -448,15 +606,6 @@ fun PrepDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Paleta", modifier = Modifier.width(64.dp), style = MaterialTheme.typography.labelMedium)
-                        Choice("Tinta: negro, blanco y rojo", spec.mode == FrameGroup.MODE_INK) { spec = spec.copy(mode = FrameGroup.MODE_INK) }
-                        Choice("Monocromo", spec.mode == FrameGroup.MODE_MONO) { spec = spec.copy(mode = FrameGroup.MODE_MONO) }
-                    }
-                    Row(
-                        Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
                         Text("Recorte", modifier = Modifier.width(64.dp), style = MaterialTheme.typography.labelMedium)
                         Choice("Automático", editing == null && spec.crop == null && spec.autoCrop) {
                             draft = null
@@ -475,7 +624,13 @@ fun PrepDialog(
                             }
                         }
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (spec.isColor) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(checked = spec.vivid, onCheckedChange = { spec = spec.copy(vivid = it) })
+                            Text("  Avivar un 10 % (contraste y saturación)", modifier = Modifier.weight(1f))
+                        }
+                    }
+                    if (!spec.isColor) Row(verticalAlignment = Alignment.CenterVertically) {
                         Switch(checked = spec.paperWhite, onCheckedChange = { spec = spec.copy(paperWhite = it) })
                         Text("  Papel a blanco", modifier = Modifier.weight(1f))
                         Switch(
@@ -485,7 +640,7 @@ fun PrepDialog(
                         )
                         Text("  Sellos en rojo", modifier = Modifier.weight(1f))
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (!spec.isColor) Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Tinta", modifier = Modifier.width(64.dp), style = MaterialTheme.typography.labelMedium)
                         Slider(
                             value = (if (spec.gamma > 0f) spec.gamma else usedGamma).coerceIn(1f, 2f),
@@ -521,7 +676,7 @@ fun PrepDialog(
                         Choice("Centrada", abs(spec.ax - 0.5f) <= 0.01f) { spec = spec.copy(ax = 0.5f) }
                         Choice("A la derecha", spec.ax >= 0.99f) { spec = spec.copy(ax = 1f) }
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (!spec.isColor) Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Margen", modifier = Modifier.width(64.dp), style = MaterialTheme.typography.labelMedium)
                         Slider(
                             value = spec.margin.coerceIn(0f, 0.03f),
@@ -897,12 +1052,11 @@ private fun WallRows(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Paleta", style = MaterialTheme.typography.labelMedium)
-                Choice("Tinta", group.mode != FrameGroup.MODE_MONO) {
-                    change { Layout.setGroup(it, group.id) { g -> g.copy(mode = FrameGroup.MODE_INK) } }
-                }
-                Choice("Monocromo", group.mode == FrameGroup.MODE_MONO) {
-                    change { Layout.setGroup(it, group.id) { g -> g.copy(mode = FrameGroup.MODE_MONO) } }
+                Text("Modo especial", style = MaterialTheme.typography.labelMedium)
+                for (info in MODE_INFOS) {
+                    Choice(info.title, group.mode == info.mode) {
+                        change { Layout.setGroup(it, group.id) { g -> g.copy(mode = info.mode) } }
+                    }
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {

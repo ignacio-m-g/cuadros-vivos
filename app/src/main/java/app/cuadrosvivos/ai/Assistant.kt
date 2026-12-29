@@ -151,10 +151,22 @@ object Assistant {
         } ?: return null
         val fits = bitmap.width == frame.targetWidth && bitmap.height == frame.targetHeight
         val raw = if (fits && frame.raw && Panel.rawFor(frame.targetWidth, frame.targetHeight)) Panel.pack(bitmap, frame.rawFlip) else null
-        val jpeg = Ink.transport(bitmap)
+        // Una preparada en color, a un cuadro sin envío exacto, va sin tramar: el cuadro trama él mismo.
+        val tone = Ink.toneFile(file)
+        val jpeg = if (raw == null && tone.exists()) Pair(tone.readBytes(), 95) else Ink.transport(bitmap)
         bitmap.recycle()
         return Exact(jpeg.first, jpeg.second, raw)
     }
+
+    /** Nombre de cada modo de preparación, tal como se enseña. */
+    fun modeName(mode: String): String = when (mode) {
+        FrameGroup.MODE_COLOR -> "Color fiel"
+        FrameGroup.MODE_MONO -> "Blanco y negro"
+        else -> "Tinta china"
+    }
+
+    /** Prefijos con que se etiquetan las imágenes preparadas (también los de versiones anteriores). */
+    private val MODE_PREFIXES = listOf("Color fiel · ", "Blanco y negro · ", "Tinta china · ", "Tinta · ", "Monocromo · ")
 
     /** Una de las anteriores de un cuadro, lista para volver a él sin recomponerla si aún le vale. */
     private fun again(frame: Frame, file: File): Delivery? {
@@ -803,8 +815,8 @@ object Assistant {
         val full = Ink.render(source, scan, spec, w, h, true) ?: throw IOException("No se pudo leer la imagen original")
         val png = Ink.png(full.bitmap)
         full.bitmap.recycle()
-        val kind = if (spec.mode == FrameGroup.MODE_MONO) "Monocromo" else "Tinta"
-        val plain = label.removePrefix("Tinta · ").removePrefix("Monocromo · ")
+        val kind = modeName(spec.mode)
+        val plain = MODE_PREFIXES.fold(label) { acc, prefix -> acc.removePrefix(prefix) }
         val text = "$kind · ${plain.ifBlank { "obra" }}".take(160)
         val file = Gallery.addBytes(ctx, png, text)
         // Vista reducida en tonos continuos: es lo que se enseña en la app (el tramado, reducido, se ve a puntos).
@@ -812,6 +824,14 @@ object Assistant {
         if (small != null) {
             Ink.previewFile(file).writeBytes(Ink.jpeg(small.bitmap, 90))
             small.bitmap.recycle()
+        }
+        // En color, también la versión sin tramar a tamaño completo: es la que va a un cuadro sin envío exacto.
+        if (spec.isColor) {
+            val tone = Ink.render(source, scan, spec, w, h, false)
+            if (tone != null) {
+                Ink.toneFile(file).writeBytes(Ink.jpeg(tone.bitmap, 95))
+                tone.bitmap.recycle()
+            }
         }
         val note = JSONObject()
         note.put("w", w)
@@ -827,8 +847,12 @@ object Assistant {
         val grown = if (full.upscale > 1.03f) ", original ampliado x${(full.upscale * 100f).toInt() / 100f}" else ""
         Store.log(
             ctx,
-            "Preparada para tinta ($kind) para ${frame.name}: ${w}x$h, gamma ${(full.gamma * 100f).toInt() / 100f}, " +
-                "${full.seals} sello(s) en rojo$grown, ${png.size / 1024} KB en $secs s",
+            if (spec.isColor) {
+                "Preparada en $kind para ${frame.name}: ${w}x$h, seis tintas$grown, ${png.size / 1024} KB en $secs s"
+            } else {
+                "Preparada para tinta ($kind) para ${frame.name}: ${w}x$h, gamma ${(full.gamma * 100f).toInt() / 100f}, " +
+                    "${full.seals} sello(s) en rojo$grown, ${png.size / 1024} KB en $secs s"
+            },
         )
         TrayItem(id = file.path, thumb = Ink.shown(file), full = file, candidate = null, label = text)
     }

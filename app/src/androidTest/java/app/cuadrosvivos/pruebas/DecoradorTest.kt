@@ -34,6 +34,7 @@ import app.cuadrosvivos.frame.History
 import app.cuadrosvivos.frame.Pusher
 import app.cuadrosvivos.ui.Demo
 import app.cuadrosvivos.ui.startSpec
+import app.cuadrosvivos.ui.withMode
 import app.cuadrosvivos.ui.wallCaption
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -751,7 +752,7 @@ class DecoradorTest {
         val made = item.full ?: throw AssertionError("Sin fichero")
 
         // Queda en la biblioteca: PNG a la resolución exacta del panel, con su nota y su vista reducida.
-        assertEquals("Tinta · Rama de ciruelo", item.label)
+        assertEquals("Tinta china · Rama de ciruelo", item.label)
         assertTrue(Gallery.contains(ctx, made))
         assertEquals(Pair(2160, 3060), Renderer.bounds(made))
         assertTrue(Ink.marked(made))
@@ -766,7 +767,7 @@ class DecoradorTest {
         assertTrue(Ink.previewFile(made).exists())
         assertEquals(Ink.previewFile(made).path, item.thumb?.path)
         assertEquals(Pair(540, 765), Renderer.bounds(Ink.previewFile(made)))
-        assertTrue(Lab.registro().contains("Preparada para tinta (Tinta) para Marco grande Izq"))
+        assertTrue(Lab.registro().contains("Preparada para tinta (Tinta china) para Marco grande Izq"))
 
         // Aunque el último ajuste usado sea fuerte, a lo preparado no se le aplica.
         Looks.save(ctx, Look(1.6f, 1.4f, 0.2f))
@@ -818,7 +819,7 @@ class DecoradorTest {
         assertEquals(Pair(2160, 3060), Img.medida(izq.enPantalla()))
 
         // Preparada para el pequeño, sí: a su resolución exacta.
-        val forSmall = Assistant.prepare(ctx, file, "Rama", small, examen(file), startSpec(cfg, small))
+        val forSmall = Assistant.prepare(ctx, file, "Rama", small, examen(file), startSpec(cfg, small).copy(mode = FrameGroup.MODE_INK))
         val smallFile = forSmall.full ?: throw AssertionError("Sin fichero")
         assertEquals(Pair(1200, 1600), Renderer.bounds(smallFile))
         assertEquals(Pair(300, 400), Renderer.bounds(Ink.previewFile(smallFile)))
@@ -1251,6 +1252,103 @@ class DecoradorTest {
         assertTrue(second.first, second.first.startsWith("Tarjeta de prueba enviada a 1 de 2. Marco grande Der: no admite el envío exacto."))
         assertEquals(listOf("izq"), second.second)
         assertEquals(0, der.uploads().size)
+    }
+
+    // ------------------------------------------------------------ Color fiel
+
+    /** Póster de prueba: cuatro franjas de color vivo y un degradado de gris abajo. Apaisado, para recortarlo. */
+    private fun poster(): File {
+        val w = 1800
+        val h = 1500
+        val px = IntArray(w * h)
+        val bands = intArrayOf(
+            Color.rgb(230, 40, 40), Color.rgb(40, 70, 210), Color.rgb(240, 220, 40), Color.rgb(40, 160, 70),
+        )
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                px[y * w + x] = if (y < h * 3 / 4) {
+                    bands[x * 4 / w]
+                } else {
+                    val v = x * 255 / (w - 1)
+                    Color.rgb(v, v, v)
+                }
+            }
+        }
+        val bitmap = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+        val bytes = Ink.png(bitmap)
+        bitmap.recycle()
+        return Lab.archivo("poster.png", bytes)
+    }
+
+    @Test
+    fun enColorFielSalenLasSeisTintasLlenandoElPanelYCadaColorEnSuSitio() = runBlocking {
+        val cfg = casa()
+        val file = poster()
+        val frame = cfg.frames.first { it.id == "izq" }
+        val scan = examen(file)
+        // Al cambiar a color: imagen entera, sin margen, y tamaño para llenar el panel.
+        val base = withMode(startSpec(cfg, frame), FrameGroup.MODE_COLOR)
+        assertFalse(base.autoCrop)
+        assertEquals(0f, base.margin, 0f)
+        val spec = base.copy(size = Ink.coverSize(scan, base, 2160, 3060), ay = 0.5f)
+        val place = Ink.layout(scan, spec, 2160, 3060)
+        assertTrue("Llena el ancho (${place[2]})", place[2] >= 2159f)
+        assertTrue("Llena el alto (${place[3]})", place[3] >= 3059f)
+
+        val started = System.currentTimeMillis()
+        val item = Assistant.prepare(ctx, file, "Póster", frame, scan, spec)
+        val millis = System.currentTimeMillis() - started
+        val made = item.full ?: throw AssertionError("Sin fichero")
+        assertEquals("Color fiel · Póster", item.label)
+        assertEquals("color", Ink.note(made)?.optString("mode"))
+        assertTrue(Ink.isPrepared(made))
+        assertTrue("Lleva la versión sin tramar para los cuadros sin envío exacto", Ink.toneFile(made).exists())
+        val bitmap = BitmapFactory.decodeFile(made.path)
+        guardar("color-ejemplo.png", bitmap)
+        apuntar("color-tiempos.txt", "Color fiel 2160x3060: $millis ms\n")
+        // Todos los puntos son tintas puras: se puede empaquetar para el envío exacto.
+        assertNotNull(Panel.pack(bitmap))
+        // Cada franja sale sobre todo de su tinta: rojo, azul, amarillo, verde.
+        val inks = intArrayOf(Panel.RED, Panel.BLUE, Panel.YELLOW, Panel.GREEN)
+        val names = listOf("rojo", "azul", "amarillo", "verde")
+        // El panel recorta los lados del póster apaisado: se mira el centro de cada franja que se ve.
+        val shown = Ink.layout(scan, spec, 2160, 3060)
+        for (k in 0 until 4) {
+            val cx = (shown[0] + shown[2] * (k + 0.5f) / 4f).toInt()
+            if (cx < 40 || cx > 2120) continue
+            val px = IntArray(60 * 60)
+            bitmap.getPixels(px, 0, 60, cx - 30, 900, 60, 60)
+            val share = px.count { it == inks[k] } / px.size.toFloat()
+            assertTrue("Franja ${names[k]}: $share", share > 0.5f)
+        }
+        // El degradado de abajo es de grises: solo negro y blanco, sin colores.
+        val gray = IntArray(200 * 60)
+        bitmap.getPixels(gray, 0, 200, 980, 2800, 200, 60)
+        val coloured = gray.count { it != Panel.BLACK && it != Panel.WHITE }
+        assertTrue("El gris no saca color ($coloured de ${gray.size})", coloured < gray.size / 20)
+        bitmap.recycle()
+
+        // Con el envío exacto va punto por punto; sin él, el cuadro recibe la versión sin tramar.
+        Assistant.setExact(ctx, listOf("izq"), true)
+        Assistant.send(ctx, listOf(Pair(frame, pendienteDe(item)))) { }
+        assertEquals(1, izq.brutos.size)
+        val right = cfg.frames.first { it.id == "der" }
+        val forRight = Assistant.prepare(ctx, file, "Póster", right, scan, spec)
+        val rightFile = forRight.full ?: throw AssertionError("Sin fichero")
+        Assistant.send(ctx, listOf(Pair(right, pendienteDe(forRight)))) { }
+        assertEquals(0, der.brutos.size)
+        assertArrayEquals(Ink.toneFile(rightFile).readBytes(), der.enPantalla())
+    }
+
+    @Test
+    fun seReconoceSiUnaImagenTieneColor() {
+        val poster = BitmapFactory.decodeFile(poster().path)
+        assertTrue(Ink.colorful(poster))
+        // Una pintura a tinta sobre papel envejecido no cuenta como imagen en color.
+        val painting = BitmapFactory.decodeFile(pintura().path)
+        assertFalse(Ink.colorful(painting))
+        poster.recycle()
+        painting.recycle()
     }
 
     // ------------------------------------------------------------ Identificar

@@ -1054,8 +1054,8 @@ class InterfazTest {
         assertEquals(listOf("demo-r", "demo-l"), Store.load(Lab.ctx).groups.first().frames)
 
         // La paleta del grupo.
-        compose.onNodeWithText("Monocromo").performScrollTo().performClick()
-        esperar(5, "la paleta del grupo") { Store.load(Lab.ctx).groups.first().mode == "mono" }
+        compose.onNodeWithText("Blanco y negro").performScrollTo().performClick()
+        esperar(5, "el modo del grupo") { Store.load(Lab.ctx).groups.first().mode == "mono" }
 
         // Una habitación nueva, y el cuadro pequeño se cuelga en ella.
         compose.onNodeWithText("+ Nueva habitación").performScrollTo().performClick()
@@ -1141,14 +1141,14 @@ class InterfazTest {
         assertNotNull(pending)
         assertTrue(Ink.marked(pending!!.file))
         assertEquals(Pair(2160, 3060), Renderer.bounds(pending.file))
-        assertEquals("Tinta · Pintura a tinta de ejemplo", pending.item.label)
+        assertEquals("Tinta china · Pintura a tinta de ejemplo", pending.item.label)
         assertTrue("Queda en la biblioteca", Gallery.contains(Lab.ctx, pending.file))
         assertFalse("El diálogo se cierra", hay("Guardar y poner en Marco grande Izq"))
 
         // En su ficha ya no se ofrece ajuste de imagen: se envía tal cual.
         compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").performClick()
         esperar(5, "la ficha del cuadro") { hay("Encuadrar") }
-        assertFalse("Lo ya preparado no se vuelve a preparar", hay("Tinta china…"))
+        assertFalse("Lo ya preparado no se vuelve a preparar", hay("Preparar para el panel…"))
         compose.onNodeWithText("Encuadrar").performClick()
         esperar(5, "el diálogo de encuadre") { hay("Imagen preparada para tinta: se envía tal cual.", parcial = true) }
         assertFalse(hay("Saturación", parcial = true))
@@ -1168,13 +1168,19 @@ class InterfazTest {
         compose.onNodeWithText("Biblioteca").performClick()
         esperar(5, "la biblioteca") { hayDescripcion("Póster de ejemplo · ALPES") }
         compose.onNodeWithContentDescription("Póster de ejemplo · ALPES").performClick()
-        esperar(5, "la ficha de la imagen") { hay("Preparar para tinta…") }
-        compose.onNodeWithText("Preparar para tinta…").performScrollTo().performClick()
+        esperar(5, "la ficha de la imagen") { hay("Preparar para el panel…") }
+        compose.onNodeWithText("Preparar para el panel…").performScrollTo().performClick()
         esperar(30, "el diálogo de preparar") { hay("Guardar y poner en", parcial = true) }
         esperar(90, "la vista previa") { compose.onAllNodesWithTag("vista-tinta").fetchSemanticsNodes(false).isNotEmpty() }
         // Sin la casa dada de alta no hay centro de grupo: la obra va centrada.
+        // Un cuadro suelto empieza en Color fiel, y el póster tiene color: no hay aviso.
+        compose.onNodeWithText("Color fiel").assertIsSelected()
+        assertFalse(hay("Esta imagen tiene color", parcial = true))
+        // Al elegir Tinta china se avisa de que perdería el color y aparecen sus controles.
+        compose.onNodeWithText("Tinta china").performClick()
+        esperar(5, "el aviso de color") { hay("Esta imagen tiene color: para conservarlo, elige «Color fiel».") }
+        compose.onNodeWithText("Tinta china").assertIsSelected()
         compose.onNodeWithText("Centrada").assertIsSelected()
-        compose.onNodeWithText("Tinta: negro, blanco y rojo").assertIsSelected()
 
         // Recorte a mano: aparece el editor y al terminar queda marcado.
         compose.onNodeWithText("A mano").performScrollTo().performClick()

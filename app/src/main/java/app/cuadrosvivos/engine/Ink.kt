@@ -49,7 +49,7 @@ data class Area(val left: Float, val top: Float, val right: Float, val bottom: F
  * que dieron buen resultado en la prueba real con los cuadros del salón.
  */
 data class InkSpec(
-    /** Paleta final: "tinta" (negro, blanco y rojo) o "mono" (negro y blanco). */
+    /** Paleta final: "color" (las seis tintas), "tinta" (negro, blanco y rojo) o "mono" (negro y blanco). */
     val mode: String = FrameGroup.MODE_INK,
     /** Quitar el montaje, la seda y el fondo del museo, dejando solo la obra. */
     val autoCrop: Boolean = true,
@@ -71,7 +71,11 @@ data class InkSpec(
     val ay: Float = 0.5f,
     /** Margen blanco arriba y abajo, como fracción del alto (0 a 0,03); nada si la obra sangra. */
     val margin: Float = 0.015f,
+    /** Solo en color: un 10 % más de contraste y de saturación, que el panel apaga los colores. */
+    val vivid: Boolean = true,
 ) {
+    val isColor: Boolean get() = mode == FrameGroup.MODE_COLOR
+
     fun toJson(): JSONObject {
         val o = JSONObject()
         o.put("mode", mode)
@@ -86,6 +90,7 @@ data class InkSpec(
         o.put("ax", ax.toDouble())
         o.put("ay", ay.toDouble())
         o.put("margin", margin.toDouble())
+        o.put("vivid", vivid)
         return o
     }
 
@@ -93,7 +98,7 @@ data class InkSpec(
         fun fromJson(o: JSONObject): InkSpec {
             val parts = o.optString("crop").split(",").mapNotNull { it.trim().toFloatOrNull() }
             return InkSpec(
-                mode = if (o.optString("mode") == FrameGroup.MODE_MONO) FrameGroup.MODE_MONO else FrameGroup.MODE_INK,
+                mode = o.optString("mode").let { if (FrameGroup.MODES.contains(it)) it else FrameGroup.MODE_INK },
                 autoCrop = o.optBoolean("autoCrop", true),
                 crop = if (parts.size == 4) Area(parts[0], parts[1], parts[2], parts[3]).sane() else null,
                 paperWhite = o.optBoolean("paperWhite", true),
@@ -104,6 +109,7 @@ data class InkSpec(
                 ax = o.optDouble("ax", 0.5).toFloat(),
                 ay = o.optDouble("ay", 0.5).toFloat(),
                 margin = o.optDouble("margin", 0.015).toFloat(),
+                vivid = o.optBoolean("vivid", true),
             )
         }
     }
@@ -785,6 +791,155 @@ object Ink {
         }
     }
 
+    // ---------------------------------------------------------------- Color (seis tintas)
+
+    /**
+     * Cómo se ven de verdad las seis tintas del panel (aproximado): el blanco no es blanco puro ni
+     * el negro negro puro, y los colores salen apagados. Se trama contra estos colores, para que
+     * la mezcla de puntos se parezca al original; lo que se envía son los colores puros.
+     */
+    private val SEEN_INKS = arrayOf(
+        intArrayOf(30, 30, 30),
+        intArrayOf(222, 222, 222),
+        intArrayOf(222, 206, 42),
+        intArrayOf(168, 38, 36),
+        intArrayOf(44, 78, 160),
+        intArrayOf(52, 102, 66),
+    )
+    private val PURE_INKS = intArrayOf(
+        BLACK, WHITE, 0xFFFFFF00.toInt(), RED, 0xFF0000FF.toInt(), 0xFF00FF00.toInt(),
+    )
+
+    /** Un 10 % más de contraste y de saturación, como el ajuste que se suele dar a mano. */
+    private fun vivid(px: IntArray, w: Int, x0: Int, y0: Int, x1: Int, y1: Int) {
+        val table = IntArray(256) { v -> ((v - 128) * 1.1f + 128f).roundToInt().coerceIn(0, 255) }
+        for (y in y0 until y1) {
+            var idx = y * w + x0
+            for (x in x0 until x1) {
+                val c = px[idx]
+                var r = table[(c shr 16) and 255].toFloat()
+                var g = table[(c shr 8) and 255].toFloat()
+                var b = table[c and 255].toFloat()
+                val l = 0.299f * r + 0.587f * g + 0.114f * b
+                r = l + (r - l) * 1.1f
+                g = l + (g - l) * 1.1f
+                b = l + (b - l) * 1.1f
+                px[idx] = BLACK or (r.roundToInt().coerceIn(0, 255) shl 16) or
+                    (g.roundToInt().coerceIn(0, 255) shl 8) or b.roundToInt().coerceIn(0, 255)
+                idx++
+            }
+        }
+    }
+
+    /**
+     * Tramado Floyd–Steinberg en vaivén a las seis tintas. La imagen se lleva primero al margen
+     * de luz del panel (de su negro a su blanco) y cada punto toma la tinta cuyo aspecto real
+     * se le parece más; lo que le falta o le sobra pasa a los vecinos.
+     */
+    private fun ditherColor(px: IntArray, w: Int, x0: Int, y0: Int, x1: Int, y1: Int, out: IntArray) {
+        val vw = x1 - x0
+        if (vw <= 0) return
+        val lo = SEEN_INKS[0]
+        val hi = SEEN_INKS[1]
+        var cur = FloatArray((vw + 2) * 3)
+        var next = FloatArray((vw + 2) * 3)
+        for (y in y0 until y1) {
+            val forward = ((y - y0) and 1) == 0
+            var k = if (forward) 0 else vw - 1
+            val step = if (forward) 1 else -1
+            for (n in 0 until vw) {
+                val idx = y * w + x0 + k
+                val c = px[idx]
+                val e = (k + 1) * 3
+                val r = (lo[0] + ((c shr 16) and 255) * (hi[0] - lo[0]) / 255f + cur[e]).coerceIn(-40f, 295f)
+                val g = (lo[1] + ((c shr 8) and 255) * (hi[1] - lo[1]) / 255f + cur[e + 1]).coerceIn(-40f, 295f)
+                val b = (lo[2] + (c and 255) * (hi[2] - lo[2]) / 255f + cur[e + 2]).coerceIn(-40f, 295f)
+                var best = 0
+                var bestD = Float.MAX_VALUE
+                for (i in SEEN_INKS.indices) {
+                    val ink = SEEN_INKS[i]
+                    val dr = r - ink[0]
+                    val dg = g - ink[1]
+                    val db = b - ink[2]
+                    val d = 2f * dr * dr + 4f * dg * dg + 3f * db * db
+                    if (d < bestD) {
+                        bestD = d
+                        best = i
+                    }
+                }
+                out[idx] = PURE_INKS[best]
+                val ink = SEEN_INKS[best]
+                val er = r - ink[0]
+                val eg = g - ink[1]
+                val eb = b - ink[2]
+                val a = (k + 1 + step) * 3
+                val bl = (k + 1 - step) * 3
+                cur[a] += er * 7f / 16f
+                cur[a + 1] += eg * 7f / 16f
+                cur[a + 2] += eb * 7f / 16f
+                next[bl] += er * 3f / 16f
+                next[bl + 1] += eg * 3f / 16f
+                next[bl + 2] += eb * 3f / 16f
+                next[e] += er * 5f / 16f
+                next[e + 1] += eg * 5f / 16f
+                next[e + 2] += eb * 5f / 16f
+                next[a] += er / 16f
+                next[a + 1] += eg / 16f
+                next[a + 2] += eb / 16f
+                k += step
+            }
+            val swap = cur
+            cur = next
+            next = swap
+            java.util.Arrays.fill(next, 0f)
+        }
+    }
+
+    /**
+     * Tamaño con el que una imagen llena el panel entero, sin márgenes (recortando lo que sobre).
+     * Para fotos y pósters en color, que no tienen papel alrededor que respetar.
+     */
+    fun coverSize(scan: InkScan, spec: InkSpec, w: Int, h: Int): Float {
+        val box = effectiveBox(scan, spec)
+        val cw = max(1f, box.width * scan.width)
+        val ch = max(1f, box.height * scan.height)
+        val fit = min(w / cw, h / ch)
+        val cover = max(w / cw, h / ch)
+        return (cover / fit).coerceIn(1f, 2.5f)
+    }
+
+    /**
+     * ¿Es una imagen en color? Al menos una quinta parte de sus puntos claramente saturados. Sirve
+     * para sugerir el modo adecuado al abrir la preparación.
+     */
+    fun colorful(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return false
+        val row = IntArray(w)
+        var vivid = 0
+        var n = 0
+        var y = 0
+        val stepY = max(1, h / 60)
+        val stepX = max(1, w / 60)
+        while (y < h) {
+            bitmap.getPixels(row, 0, w, 0, y, w, 1)
+            var x = 0
+            while (x < w) {
+                val c = row[x]
+                val r = (c shr 16) and 255
+                val g = (c shr 8) and 255
+                val b = c and 255
+                // El papel envejecido es beige pero poco saturado; un póster o una foto, no.
+                if (max(r, max(g, b)) - min(r, min(g, b)) > 70) vivid++
+                n++
+                x += stepX
+            }
+            y += stepY
+        }
+        return n > 0 && vivid >= n / 5
+    }
+
     private fun effectiveBox(scan: InkScan, spec: InkSpec): Area {
         val manual = spec.crop
         return (manual ?: if (spec.autoCrop) scan.box else Area.FULL).sane()
@@ -956,6 +1111,19 @@ object Ink {
         val y0 = floor(oy).toInt().coerceIn(0, h)
         val x1 = ceil(ox + aw).toInt().coerceIn(x0, w)
         val y1 = ceil(oy + ah).toInt().coerceIn(y0, h)
+        if (spec.isColor) {
+            // Color: sin papel que blanquear ni sellos; se aviva si se pide y se trama a las seis tintas.
+            if (spec.vivid) vivid(px, w, x0, y0, x1, y1)
+            val out = IntArray(w * h)
+            java.util.Arrays.fill(out, WHITE)
+            if (dither) {
+                ditherColor(px, w, x0, y0, x1, y1, out)
+            } else {
+                for (y in y0 until y1) System.arraycopy(px, y * w + x0, out, y * w + x0, x1 - x0)
+            }
+            val blankColor = 1f - (x1 - x0) / w.toFloat()
+            return InkResult(Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888), 0f, scale, 0, blankColor)
+        }
         val lum = ByteArray(w * h)
         java.util.Arrays.fill(lum, (-1).toByte())
         val flags = ByteArray(w * h)
@@ -1011,6 +1179,12 @@ object Ink {
     /** Nota que acompaña a una imagen preparada: para qué panel se hizo y con qué ajustes. */
     fun noteFile(file: File): File = File(file.path + ".ink")
 
+    /**
+     * Solo en color: la misma imagen, a tamaño completo y en tonos continuos (JPEG). Es lo que se
+     * envía a un cuadro sin envío exacto, que hará él el tramado: un JPEG ya tramado se vería mal.
+     */
+    fun toneFile(file: File): File = File(file.path + ".ct")
+
     /** Vista reducida y en tonos continuos de una imagen preparada, para enseñarla en la app. */
     fun previewFile(file: File): File = File(file.path + ".pv")
 
@@ -1037,6 +1211,7 @@ object Ink {
         try {
             if (noteFile(from).exists()) noteFile(from).copyTo(noteFile(to), overwrite = true)
             if (previewFile(from).exists()) previewFile(from).copyTo(previewFile(to), overwrite = true)
+            if (toneFile(from).exists()) toneFile(from).copyTo(toneFile(to), overwrite = true)
         } catch (e: Exception) {
             // Sin nota, la imagen se sigue reconociendo como preparada al enviarla (mirando sus colores).
         }
@@ -1045,6 +1220,7 @@ object Ink {
     fun deleteNotes(file: File) {
         noteFile(file).delete()
         previewFile(file).delete()
+        toneFile(file).delete()
     }
 
     private val analysed = ConcurrentHashMap<String, Boolean>()

@@ -53,6 +53,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -453,6 +454,9 @@ fun WallScreen(
     }
     var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     var libQuery by remember { mutableStateOf("") }
+    // Filtros de las imágenes: por resolución (resultados y biblioteca) y por modo especial (biblioteca).
+    var qualityFilter by remember { mutableStateOf<Quality?>(null) }
+    var modeFilter by remember { mutableStateOf<String?>(null) }
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(setOf<String>()) }
     var rotationPaths by remember { mutableStateOf<List<String>?>(null) }
@@ -826,11 +830,21 @@ fun WallScreen(
                     }
                     val onOpen: (TrayItem) -> Unit = { openItem = it }
                     when (Wall.segment) {
-                        0 -> TrayGrid(
-                            Wall.results,
-                            "Pide algo abajo, por voz o escrito: «un póster de Star Wars en el cuadro izquierda», «genera un bosque nevado para cada cuadro».",
-                            used, emptySet(), onOpen, onDragStart, onDrag, onDragEnd,
-                        )
+                        0 -> Column {
+                            val reference = ImageFacts.reference(config)
+                            if (Wall.results.isNotEmpty()) {
+                                FilterRow(Wall.results, reference, qualityFilter, { qualityFilter = it }, null, {}, false)
+                            }
+                            TrayGrid(
+                                filtered(Wall.results, reference, qualityFilter, null),
+                                if (Wall.results.isNotEmpty()) {
+                                    "Ninguna con esa resolución. Toca el filtro otra vez para quitarlo."
+                                } else {
+                                    "Pide algo abajo, por voz o escrito: «un póster de Star Wars en el cuadro izquierda», «genera un bosque nevado para cada cuadro»."
+                                },
+                                used, emptySet(), onOpen, onDragStart, onDrag, onDragEnd, reference,
+                            )
+                        }
                         1 -> Column {
                             Row(
                                 Modifier.padding(horizontal = 12.dp),
@@ -878,9 +892,17 @@ fun WallScreen(
                                     }) { Text("Borrar (${selected.size})") }
                                 }
                             }
-                            val shown = gallery
-                                .filter { libQuery.isBlank() || it.label.contains(libQuery.trim(), ignoreCase = true) }
-                                .take(90)
+                            val reference = ImageFacts.reference(config)
+                            val everything = remember(gallery) {
+                                gallery.map { g ->
+                                    TrayItem(id = g.file.path, thumb = Ink.shown(g.file), full = g.file, candidate = null, label = g.label)
+                                }
+                            }
+                            val matching = everything.filter { libQuery.isBlank() || it.label.contains(libQuery.trim(), ignoreCase = true) }
+                            if (everything.isNotEmpty()) {
+                                FilterRow(matching, reference, qualityFilter, { qualityFilter = it }, modeFilter, { modeFilter = it }, true)
+                            }
+                            val shown = filtered(matching, reference, qualityFilter, modeFilter).take(120)
                             val onLibraryTap: (TrayItem) -> Unit = { item ->
                                 if (selecting) {
                                     selected = if (selected.contains(item.id)) selected - item.id else selected + item.id
@@ -892,18 +914,24 @@ fun WallScreen(
                                 }
                             }
                             TrayGrid(
-                                shown.map { g ->
-                                    TrayItem(id = g.file.path, thumb = Ink.shown(g.file), full = g.file, candidate = null, label = g.label)
+                                shown,
+                                when {
+                                    everything.isEmpty() -> "Aquí quedan las imágenes generadas y las que envíes a un cuadro."
+                                    qualityFilter != null || modeFilter != null -> "Nada con esos filtros. Toca un filtro elegido para quitarlo."
+                                    else -> "Nada coincide con esa búsqueda."
                                 },
-                                if (libQuery.isBlank()) "Aquí quedan las imágenes generadas y las que envíes a un cuadro." else "Nada coincide con esa búsqueda.",
-                                used, selected, onLibraryTap, onDragStart, onDrag, onDragEnd,
+                                used, selected, onLibraryTap, onDragStart, onDrag, onDragEnd, reference,
                             )
                         }
                         2 -> SceneList(
                             scenes = scenes,
                             schedules = schedules,
                             busy = Wall.busy,
-                            caption = { scene -> config.scopeLabel(scene.roomId, scene.groupId) },
+                            caption = { scene ->
+                                val mode = ImageFacts.sceneMode(scene.entries.map { it.file })
+                                listOf(config.scopeLabel(scene.roomId, scene.groupId), if (mode != null) ImageFacts.modeShort(mode) else "")
+                                    .filter { it.isNotBlank() }.joinToString(" · ")
+                            },
                             onApply = applyScene,
                             onSchedule = { scene -> scheduleScene = scene },
                             onLoad = { scene ->
@@ -945,7 +973,7 @@ fun WallScreen(
                             TrayGrid(
                                 Wall.deviceItems,
                                 "Pulsa «Cargar»: se despiertan los cuadros y se traen sus imágenes para reutilizarlas en cualquiera de ellos.",
-                                used, emptySet(), onOpen, onDragStart, onDrag, onDragEnd,
+                                used, emptySet(), onOpen, onDragStart, onDrag, onDragEnd, ImageFacts.reference(config),
                             )
                         }
                     }
@@ -1060,7 +1088,11 @@ fun WallScreen(
                 if (file != null) {
                     Wall.pending = Wall.pending + Pair(frame.id, Assistant.pendingOf(made, file))
                     Wall.error = false
-                    Wall.status = "Preparada para tinta y pendiente en ${frame.name}: se enviará tal cual. Pulsa Enviar."
+                    Wall.status = if (spec.isColor) {
+                        "Preparada en Color fiel y pendiente en ${frame.name}. Pulsa Enviar."
+                    } else {
+                        "Preparada para tinta y pendiente en ${frame.name}: se enviará tal cual. Pulsa Enviar."
+                    }
                 }
                 // La paleta elegida queda como la del grupo: de ella parte la obra del cuadro de al lado.
                 val group = config.groupOf(frame.id)
@@ -1390,6 +1422,7 @@ fun TrayGrid(
     onDragStart: (TrayItem, Offset) -> Unit,
     onDrag: (Offset) -> Unit,
     onDragEnd: () -> Unit,
+    reference: Pair<Int, Int> = Pair(2160, 3060),
 ) {
     if (list.isEmpty()) {
         Text(emptyText, Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium)
@@ -1407,7 +1440,7 @@ fun TrayGrid(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(list, key = { it.id }) { item ->
-                    TrayThumb(item, used[item.id], selected.contains(item.id), onTap, onDragStart, onDrag, onDragEnd)
+                    TrayThumb(item, used[item.id], selected.contains(item.id), onTap, onDragStart, onDrag, onDragEnd, reference)
                 }
             }
         }
@@ -1423,6 +1456,7 @@ fun TrayThumb(
     onDragStart: (TrayItem, Offset) -> Unit,
     onDrag: (Offset) -> Unit,
     onDragEnd: () -> Unit,
+    reference: Pair<Int, Int> = Pair(2160, 3060),
 ) {
     var origin by remember { mutableStateOf(Offset.Zero) }
     val source = item.thumb ?: item.full
@@ -1459,19 +1493,39 @@ fun TrayThumb(
                 modifier = Modifier.fillMaxSize().alpha(if (item.ok) 1f else 0.45f),
             )
         }
-        // Resolución real del resultado: lo que más importa para un cuadro de 28".
-        val candidate = item.candidate
-        if (candidate != null) {
-            Text(
-                "${candidate.width}×${candidate.height}",
-                modifier = Modifier
+        // Resolución, con un punto de color: verde si llena el cuadro, ámbar si hay que ampliarla algo, rojo si poco.
+        val size = remember(item.id, item.full?.path) { ImageFacts.size(item) }
+        val quality = ImageFacts.quality(size, reference)
+        if (size != null) {
+            Row(
+                Modifier
                     .align(Alignment.BottomStart)
                     .padding(6.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(Color.Black.copy(alpha = 0.6f))
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .semantics { contentDescription = "Resolución ${quality?.label ?: ""}".trim() }
                     .padding(horizontal = 7.dp, vertical = 2.dp),
-                color = Color.White,
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (quality != null) Box(Modifier.size(8.dp).clip(CircleShape).background(quality.color))
+                Text("${size.first}×${size.second}", color = Color.White, style = MaterialTheme.typography.labelSmall)
+            }
+        }
+        // Modo especial en que está preparada, si lo está.
+        val mode = remember(item.id) { ImageFacts.mode(item) }
+        if (mode != null) {
+            Text(
+                ImageFacts.modeShort(mode),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(start = 6.dp, end = 6.dp, bottom = 26.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(MaterialTheme.colorScheme.secondaryContainer)
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
                 style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
             )
         }
         if (usedBy != null) {
@@ -1599,11 +1653,7 @@ fun ItemDialog(
                         Text("Poner en ${frame.name.ifBlank { "cuadro" }}")
                     }
                 }
-                if (!prepared && frames.isNotEmpty()) {
-                    Button(onClick = onPrepare, modifier = Modifier.fillMaxWidth()) {
-                        Text("Preparar para tinta…")
-                    }
-                }
+                if (!prepared && frames.isNotEmpty()) SpecialModesButton(enabled = true, onClick = onPrepare)
                 if (splitLabel != null) {
                     Text(
                         "Repartir entre $splitLabel (para imágenes apaisadas)",
@@ -1783,12 +1833,8 @@ fun FrameSheet(
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = onRemove, modifier = Modifier.weight(1f)) { Text("Quitar", maxLines = 1) }
                         OutlinedButton(onClick = onAdjust, modifier = Modifier.weight(1f)) { Text("Encuadrar", maxLines = 1) }
-                        if (!Ink.marked(pending.file)) {
-                            OutlinedButton(enabled = !busy, onClick = onPrepare, modifier = Modifier.weight(1f)) {
-                                Text("Tinta china…", maxLines = 1)
-                            }
-                        }
                     }
+                    if (!Ink.marked(pending.file)) SpecialModesButton(enabled = !busy, onClick = onPrepare)
                     Button(enabled = !busy, onClick = onSendNow, modifier = Modifier.fillMaxWidth()) {
                         Text("Enviar ahora a este cuadro")
                     }
