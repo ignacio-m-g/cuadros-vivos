@@ -1063,7 +1063,8 @@ class FlujoTest {
 
     @Test
     fun seTraenTodasLasImagenesDeUnaGaleriaGrandePorPaginas(): Unit = runBlocking {
-        for (i in 0 until 75) izq.guardar("default", "obra_${100 + i}.jpg", Img.liso(300, 400, Img.CIAN), i.toLong())
+        val image = Img.liso(1200, 1600, Img.CIAN)
+        for (i in 0 until 75) izq.guardar("default", "obra_${100 + i}.jpg", image, i.toLong())
         val loaded = Assistant.loadFromFrames(ctx) { }
         assertEquals(75, loaded.items.count { it.label.startsWith("Marco grande Izq") })
         assertTrue(Lab.registro().contains("Marco grande Izq: 75 imágenes guardadas en el cuadro (default: 75)"))

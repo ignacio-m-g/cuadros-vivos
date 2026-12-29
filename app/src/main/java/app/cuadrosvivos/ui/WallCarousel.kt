@@ -21,6 +21,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -241,8 +243,8 @@ private fun ZonePanel(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (zone.caption.isNotBlank()) {
-            Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (zone.caption.isNotBlank() || actions != null) {
+            Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     zone.caption,
                     modifier = Modifier.weight(1f),
@@ -260,6 +262,42 @@ private fun ZonePanel(
                     style = MaterialTheme.typography.labelSmall,
                     color = if (waiting > 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (actions != null) {
+                    // Menú de la zona: lo que se hace con lo que ya muestran sus cuadros.
+                    var menuOpen by remember { mutableStateOf(false) }
+                    val all = frames.map { it.id }.toSet()
+                    val menuName = "Menú de " + zone.caption.ifBlank { "los cuadros" }
+                    Box {
+                        Text(
+                            "\u22EE",
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .semantics { contentDescription = menuName }
+                                .clickable { menuOpen = true }
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Guardar como escena lo que muestran") },
+                                enabled = !busy,
+                                onClick = {
+                                    menuOpen = false
+                                    actions.saveShown(all)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Ver qué muestran ahora") },
+                                enabled = !busy,
+                                onClick = {
+                                    menuOpen = false
+                                    actions.refresh(all)
+                                },
+                            )
+                        }
+                    }
+                }
             }
         }
         Row(verticalAlignment = Alignment.Bottom) {
@@ -304,6 +342,10 @@ class ZoneActions(
     val send: (Set<String>) -> Unit,
     val scene: (Set<String>) -> Unit,
     val clear: (Set<String>) -> Unit,
+    /** Guardar como escena lo que muestran ahora esos cuadros. */
+    val saveShown: (Set<String>) -> Unit = {},
+    /** Despertar esos cuadros y ver qué muestran de verdad (por si se cambió desde otra app). */
+    val refresh: (Set<String>) -> Unit = {},
 )
 
 /**

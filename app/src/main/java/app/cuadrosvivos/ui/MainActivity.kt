@@ -384,6 +384,8 @@ fun WallScreen(
     var askSceneName by remember { mutableStateOf(false) }
     // Cuadros cuya imagen pendiente entra en la escena que se va a guardar (null: todos).
     var sceneFrames by remember { mutableStateOf<Set<String>?>(null) }
+    // La escena se guarda con lo que muestran ahora los cuadros, no con lo pendiente.
+    var sceneFromShown by remember { mutableStateOf(false) }
     // Pared plegada a una franja mientras se recorren los resultados.
     var wallCompact by remember { mutableStateOf(false) }
     val trayScroll = remember {
@@ -588,9 +590,25 @@ fun WallScreen(
         send = { ids -> sendSome(ids) },
         scene = { ids ->
             sceneFrames = ids
+            sceneFromShown = false
             askSceneName = true
         },
         clear = { ids -> Wall.pending = Wall.pending - ids },
+        saveShown = { ids ->
+            sceneFrames = ids
+            sceneFromShown = true
+            askSceneName = true
+        },
+        refresh = { ids ->
+            launchTask {
+                val frames = config.ordered().filter { ids.contains(it.id) }
+                Wall.status = "Despertando ${frames.size} cuadro(s) para ver qué muestran… (si duermen, hasta minuto y medio)"
+                val said = frames.map { Pusher.probe(ctx, it) }
+                Wall.tick++
+                reload()
+                Wall.status = said.joinToString(" · ")
+            }
+        },
     )
 
     val sendOne: (Frame) -> Unit = { frame ->
@@ -752,6 +770,7 @@ fun WallScreen(
                         Button(enabled = !Wall.busy, onClick = sendAll) { Text("Enviar todo (${Wall.pending.size})") }
                         TextButton(onClick = {
                             sceneFrames = null
+                            sceneFromShown = false
                             askSceneName = true
                         }) { Text("Escena con todo") }
                         TextButton(enabled = !Wall.busy, onClick = { Wall.pending = emptyMap() }) { Text("Limpiar todo") }
@@ -1255,7 +1274,20 @@ fun WallScreen(
     if (askSceneName) {
         var name by remember { mutableStateOf("") }
         val only = sceneFrames
-        val chosen = if (only == null) Wall.pending else Wall.pending.filterKeys { only.contains(it) }
+        val fromShown = sceneFromShown
+        // Cada imagen de la escena, con su encuadre: lo pendiente, o lo que muestran ya (que está a su medida).
+        val chosen: Map<String, Pending> = if (fromShown) {
+            val shown = remember(only) { Assistant.shownNow(ctx, only ?: config.frames.map { it.id }) }
+            shown.mapValues { (frameId, file) ->
+                val frame = config.frames.first { it.id == frameId }
+                Pending(TrayItem(id = file.path, thumb = file, full = file, candidate = null, label = frame.name), file, 0.5f, 0.5f, 1f)
+            }
+        } else if (only == null) {
+            Wall.pending
+        } else {
+            Wall.pending.filterKeys { only.contains(it) }
+        }
+        val absent = if (fromShown) config.ordered().filter { (only == null || only.contains(it.id)) && !chosen.containsKey(it.id) } else emptyList()
         // Una escena cuyos cuadros son todos de una habitación (o de un grupo) queda ligada a ella.
         val reach = config.scopeOf(chosen.keys)
         val reachLabel = config.scopeLabel(reach.first, reach.second)
@@ -1265,6 +1297,14 @@ fun WallScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(name, { name = it }, label = { Text("Nombre (p. ej. Navidad)") }, singleLine = true)
+                    if (fromShown) {
+                        Text(
+                            "Con lo que muestran ahora ${chosen.size} cuadro(s), según lo último que vio la app. " +
+                                "Si lo cambiaste desde la app de BLOOMIN8, usa antes «Ver qué muestran ahora» en el menú ⋮." +
+                                if (absent.isNotEmpty()) " Sin imagen conocida: ${absent.joinToString(", ") { it.name }}." else "",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                     if (reachLabel.isNotBlank()) {
                         Text(
                             "Escena de $reachLabel: cada imagen irá al cuadro que ocupe su puesto, de izquierda a derecha.",
@@ -1274,7 +1314,7 @@ fun WallScreen(
                 }
             },
             confirmButton = {
-                TextButton(enabled = name.isNotBlank(), onClick = {
+                TextButton(enabled = name.isNotBlank() && chosen.isNotEmpty(), onClick = {
                     val places = config.framesOfScope(reach.first, reach.second).map { it.id }
                     val entries = chosen.map {
                         SceneEntry(it.key, it.value.file, it.value.cx, it.value.cy, it.value.zoom, places.indexOf(it.key))

@@ -1004,6 +1004,27 @@ class InterfazTest {
     }
 
     @Test
+    fun desdeElMenuDeUnaZonaSeGuardaComoEscenaLoQueMuestranSusCuadros() = prueba {
+        abrir("home")
+        esperar(10, "la pared por zonas") { hay("Salón · díptico") }
+        compose.onNodeWithContentDescription("Menú de Salón · díptico").performClick()
+        esperar(5, "el menú de la zona") { hay("Guardar como escena lo que muestran") }
+        assertTrue(hay("Ver qué muestran ahora"))
+        compose.onNodeWithText("Guardar como escena lo que muestran").performClick()
+        esperar(5, "el diálogo de la escena") { hay("Con lo que muestran ahora 2 cuadro(s)", parcial = true) }
+        compose.onNodeWithText("Nombre (p. ej. Navidad)").performTextInput("Tal como está")
+        compose.onNodeWithText("Guardar").performClick()
+        esperar(5, "la escena guardada") { Scenes.list(Lab.ctx).any { it.name == "Tal como está" } }
+        val scene = Scenes.list(Lab.ctx).first { it.name == "Tal como está" }
+        // Las dos imágenes que muestran los cuadros del salón, y no lo pendiente.
+        assertEquals(setOf("demo-l", "demo-r"), scene.entries.map { it.frameId }.toSet())
+        for (entry in scene.entries) {
+            assertArrayEquals(Pusher.thumbFile(Lab.ctx, entry.frameId).readBytes(), entry.file.readBytes())
+        }
+        assertEquals("El salón es un díptico: la escena va por puestos", "demo-g1", scene.groupId)
+    }
+
+    @Test
     fun alRecorrerLosResultadosLaParedSePliegaYSigueAdmitiendoImagenes() = prueba {
         abrir("home")
         esperar(10, "la pared por zonas") { hay("Salón · díptico") }

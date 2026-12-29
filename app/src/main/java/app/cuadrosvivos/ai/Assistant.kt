@@ -159,6 +159,24 @@ object Assistant {
         return Exact(jpeg.first, jpeg.second, raw)
     }
 
+    /**
+     * Lo que muestra ahora cada uno de esos cuadros, según lo último que la app sabe: lo enviado
+     * por ella (el original sin pérdida, si fue punto por punto) o lo leído del cuadro al
+     * despertarlo. Los cuadros de los que no se sabe nada no aparecen.
+     */
+    fun shownNow(ctx: Context, frameIds: Collection<String>): Map<String, File> {
+        val cfg = Store.load(ctx)
+        val out = LinkedHashMap<String, File>()
+        for (frame in cfg.ordered()) {
+            if (!frameIds.contains(frame.id)) continue
+            val exact = if (frame.rawShown) History.list(ctx, frame.id).firstOrNull() else null
+            val thumb = Pusher.thumbFile(ctx, frame.id)
+            val file = exact ?: (if (thumb.exists() && thumb.length() > 0L) thumb else null)
+            if (file != null) out[frame.id] = file
+        }
+        return out
+    }
+
     /** Nombre de cada modo de preparación, tal como se enseña. */
     fun modeName(mode: String): String = when (mode) {
         FrameGroup.MODE_COLOR -> "Color fiel"
@@ -681,7 +699,7 @@ object Assistant {
                 async {
                     val listed = if (awake.contains(frame.id)) Pusher.listImages(ctx, frame) else null
                     if (listed == null) {
-                        if (!awake.contains(frame.id)) Store.log(ctx, "${frame.name}: no responde; se conserva lo que ya se había traído")
+                        if (!awake.contains(frame.id)) Store.log(ctx, "${frame.name}: no responde; no se pueden leer sus imágenes (se conserva lo ya traído)")
                         return@async frame.name
                     }
                     val folder = frameFolder(ctx, frame.id)
