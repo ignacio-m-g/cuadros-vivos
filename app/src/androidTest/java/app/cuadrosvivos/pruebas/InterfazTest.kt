@@ -621,8 +621,9 @@ class InterfazTest {
         // Cambiar el nombre.
         compose.onAllNodesWithContentDescription("Cambiar el nombre de la escena")[1].performScrollTo().performClick()
         esperar(5, "el diálogo de nombre") { hay("Cambiar el nombre") }
-        compose.onNodeWithText("Verano").performTextClearance()
-        compose.onNodeWithText("Nombre de la escena").performTextInput("Verano 2026")
+        val field = compose.onNode(hasSetTextAction() and hasAnyAncestor(isDialog()))
+        field.performTextClearance()
+        field.performTextInput("Verano 2026")
         compose.onNodeWithText("Guardar").performClick()
         esperar(5, "el nombre nuevo") { Scenes.list(Lab.ctx).any { it.name == "Verano 2026" } }
         assertFalse(Scenes.list(Lab.ctx).any { it.name == "Verano" })
