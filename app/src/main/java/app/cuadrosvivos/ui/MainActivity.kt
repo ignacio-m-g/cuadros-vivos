@@ -62,10 +62,12 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledIconButton
@@ -386,6 +388,9 @@ fun WallScreen(
     var sceneFrames by remember { mutableStateOf<Set<String>?>(null) }
     // La escena se guarda con lo que muestran ahora los cuadros, no con lo pendiente.
     var sceneFromShown by remember { mutableStateOf(false) }
+    // Gestión de escenas: la que se renombra y el diálogo de crear una nueva.
+    var renaming by remember { mutableStateOf<Scene?>(null) }
+    var creatingScene by remember { mutableStateOf(false) }
     // Pared plegada a una franja mientras se recorren los resultados.
     var wallCompact by remember { mutableStateOf(false) }
     val trayScroll = remember {
@@ -412,6 +417,7 @@ fun WallScreen(
     // Imágenes llegadas desde otra app: se refresca la biblioteca. La ficha de la primera queda
     // abierta mientras Wall.incoming siga puesta, también si Android recrea la pantalla entonces.
     LaunchedEffect(Wall.tick) { gallery = Gallery.list(ctx) }
+    LaunchedEffect(scenes) { ImageFacts.learnFiles(ctx, scenes.flatMap { s -> s.entries.map { it.file } }) }
     // Lo ya traído de los cuadros sigue ahí al volver a abrir la app, sin despertarlos.
     LaunchedEffect(Unit) {
         if (Wall.deviceItems.isEmpty()) {
@@ -954,6 +960,8 @@ fun WallScreen(
                             schedules = schedules,
                             busy = Wall.busy,
                             caption = { scene ->
+                                @Suppress("UNUSED_VARIABLE")
+                                val seen = ImageFacts.version
                                 val mode = ImageFacts.sceneMode(scene.entries.map { it.file })
                                 listOf(config.scopeLabel(scene.roomId, scene.groupId), if (mode != null) ImageFacts.modeShort(mode) else "")
                                     .filter { it.isNotBlank() }.joinToString(" · ")
@@ -967,6 +975,8 @@ fun WallScreen(
                                 // Para verla hay que tener la pared en grande.
                                 wallCompact = false
                             },
+                            onRename = { scene -> renaming = scene },
+                            onCreate = { creatingScene = true },
                             onDelete = { scene ->
                                 confirm = Pair("¿Borrar la escena «${scene.name}»?") {
                                     Scenes.delete(ctx, scene.id)
@@ -1273,6 +1283,88 @@ fun WallScreen(
         )
     }
 
+    val toRename = renaming
+    if (toRename != null) {
+        var name by remember(toRename.id) { mutableStateOf(toRename.name) }
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text("Cambiar el nombre") },
+            text = { OutlinedTextField(name, { name = it }, label = { Text("Nombre de la escena") }, singleLine = true) },
+            confirmButton = {
+                TextButton(enabled = name.isNotBlank() && name.trim() != toRename.name, onClick = {
+                    Scenes.rename(ctx, toRename.id, name.trim())
+                    scenes = Scenes.list(ctx)
+                    Wall.status = "Escena «${toRename.name}» ahora se llama «${name.trim()}»."
+                    renaming = null
+                }) { Text("Guardar") }
+            },
+            dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancelar") } },
+        )
+    }
+
+    if (creatingScene) {
+        // Crear una escena: con qué cuadros (por zonas) y con qué imágenes (lo que muestran o lo pendiente).
+        val zones = wallZones(config)
+        var picked by remember { mutableStateOf(config.frames.map { it.id }.toSet()) }
+        var fromPending by remember { mutableStateOf(false) }
+        val pendingHere = picked.count { Wall.pending.containsKey(it) }
+        AlertDialog(
+            onDismissRequest = { creatingScene = false },
+            title = { Text("Crear escena") },
+            text = {
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("Con qué cuadros", style = MaterialTheme.typography.labelLarge)
+                    for (zone in zones) {
+                        val ids = zone.frames.map { it.id }.toSet()
+                        val all = picked.containsAll(ids)
+                        Row(
+                            Modifier.fillMaxWidth().clickable { picked = if (all) picked - ids else picked + ids },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked = all, onCheckedChange = { on -> picked = if (on) picked + ids else picked - ids })
+                            Text(zone.caption.ifBlank { "Todos los cuadros" }, style = MaterialTheme.typography.titleSmall)
+                        }
+                        for (f in zone.frames) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 24.dp).clickable {
+                                    picked = if (picked.contains(f.id)) picked - f.id else picked + f.id
+                                },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = picked.contains(f.id),
+                                    onCheckedChange = { on -> picked = if (on) picked + f.id else picked - f.id },
+                                )
+                                Text(f.name)
+                            }
+                        }
+                    }
+                    Text("Con qué imágenes", style = MaterialTheme.typography.labelLarge)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = !fromPending, onClick = { fromPending = false })
+                        Text("Lo que muestran ahora")
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = fromPending, enabled = pendingHere > 0, onClick = { fromPending = true })
+                        Text(if (pendingHere > 0) "Lo pendiente en la pared ($pendingHere)" else "Lo pendiente en la pared (no hay)")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = picked.isNotEmpty(), onClick = {
+                    sceneFrames = picked
+                    sceneFromShown = !fromPending
+                    creatingScene = false
+                    askSceneName = true
+                }) { Text("Siguiente") }
+            },
+            dismissButton = { TextButton(onClick = { creatingScene = false }) { Text("Cancelar") } },
+        )
+    }
+
     if (askSceneName) {
         var name by remember { mutableStateOf("") }
         val only = sceneFrames
@@ -1473,6 +1565,8 @@ fun TrayGrid(
     onDragEnd: () -> Unit,
     reference: Pair<Int, Int> = Pair(2160, 3060),
 ) {
+    val ctx = LocalContext.current
+    LaunchedEffect(list) { ImageFacts.learn(ctx, list) }
     if (list.isEmpty()) {
         Text(emptyText, Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium)
     } else {
@@ -1543,7 +1637,10 @@ fun TrayThumb(
             )
         }
         // Resolución, con un punto de color: verde si llena el cuadro, ámbar si hay que ampliarla algo, rojo si poco.
-        val size = remember(item.id, item.full?.path) { ImageFacts.size(item) }
+        // Lo ya averiguado de la imagen (se calcula una vez, en segundo plano, y se guarda).
+        @Suppress("UNUSED_VARIABLE")
+        val seen = ImageFacts.version
+        val size = ImageFacts.size(item)
         val quality = ImageFacts.quality(size, reference)
         if (size != null) {
             Row(
@@ -1562,7 +1659,7 @@ fun TrayThumb(
             }
         }
         // Modo especial en que está preparada, si lo está.
-        val mode = remember(item.id) { ImageFacts.mode(item) }
+        val mode = ImageFacts.mode(item)
         if (mode != null) {
             Text(
                 ImageFacts.modeShort(mode),
@@ -1604,13 +1701,24 @@ fun SceneList(
     onLoad: (Scene) -> Unit,
     onSchedule: (Scene) -> Unit,
     onDelete: (Scene) -> Unit,
+    onRename: (Scene) -> Unit = {},
+    onCreate: () -> Unit = {},
 ) {
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        if (scenes.isEmpty()) {
-            Text("Prepara la pared a tu gusto y pulsa «Guardar escena». Luego la recuperas aquí o por voz: «pon la escena Navidad».")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (scenes.isEmpty()) {
+                    "Una escena guarda qué imagen va en cada cuadro. Luego la pones aquí o por voz: «pon la escena Navidad»."
+                } else {
+                    "${scenes.size} escena(s). Por voz: «pon la escena ${scenes.first().name}»."
+                },
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Button(onClick = onCreate) { Text("Crear escena") }
         }
         for (scene in scenes) {
             Card(Modifier.fillMaxWidth()) {
@@ -1647,6 +1755,9 @@ fun SceneList(
                         Button(enabled = !busy, onClick = { onApply(scene) }) { Text("Aplicar") }
                         TextButton(onClick = { onLoad(scene) }) { Text("Ver en pared") }
                         Spacer(Modifier.weight(1f))
+                        IconButton(onClick = { onRename(scene) }) {
+                            Icon(Icons.Outlined.Edit, contentDescription = "Cambiar el nombre de la escena")
+                        }
                         IconButton(onClick = { onSchedule(scene) }) {
                             Icon(Icons.Outlined.Schedule, contentDescription = "Programar la escena")
                         }

@@ -26,6 +26,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
@@ -611,6 +612,33 @@ class InterfazTest {
         esperar(5, "que la escena desaparezca") { !hay("Navidad") }
         assertEquals(listOf("Verano"), Scenes.list(Lab.ctx).map { it.name })
         assertTrue("Su programación se borra con ella", Schedules.load(Lab.ctx).isEmpty())
+    }
+
+    @Test
+    fun lasEscenasSeRenombranYSeCreanEligiendoLosCuadros() = prueba {
+        abrir("scenes")
+        esperar(5, "las escenas") { hay("Verano") }
+        // Cambiar el nombre.
+        compose.onAllNodesWithContentDescription("Cambiar el nombre de la escena")[1].performScrollTo().performClick()
+        esperar(5, "el diálogo de nombre") { hay("Cambiar el nombre") }
+        compose.onNodeWithText("Verano").performTextClearance()
+        compose.onNodeWithText("Nombre de la escena").performTextInput("Verano 2026")
+        compose.onNodeWithText("Guardar").performClick()
+        esperar(5, "el nombre nuevo") { Scenes.list(Lab.ctx).any { it.name == "Verano 2026" } }
+        assertFalse(Scenes.list(Lab.ctx).any { it.name == "Verano" })
+
+        // Crear una escena eligiendo los cuadros, con lo que muestran ahora.
+        compose.onNodeWithText("Crear escena").performClick()
+        esperar(5, "el diálogo de crear") { hay("Con qué cuadros") }
+        compose.onNode(hasText("Cuadro pequeño") and hasAnyAncestor(isDialog())).performClick()
+        compose.onNodeWithText("Lo que muestran ahora").assertIsDisplayed()
+        compose.onNodeWithText("Siguiente").performClick()
+        esperar(5, "el nombre de la escena") { hay("Con lo que muestran ahora 2 cuadro(s)", parcial = true) }
+        compose.onNodeWithText("Nombre (p. ej. Navidad)").performTextInput("Dos grandes")
+        compose.onNodeWithText("Guardar").performClick()
+        esperar(5, "la escena creada") { Scenes.list(Lab.ctx).any { it.name == "Dos grandes" } }
+        val made = Scenes.list(Lab.ctx).first { it.name == "Dos grandes" }
+        assertEquals(setOf("demo-l", "demo-r"), made.entries.map { it.frameId }.toSet())
     }
 
     @Test

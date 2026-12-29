@@ -27,6 +27,15 @@ import app.cuadrosvivos.data.FrameGroup
 import app.cuadrosvivos.engine.Ink
 import app.cuadrosvivos.engine.Renderer
 import java.io.File
+import android.content.Context
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 
@@ -45,7 +54,86 @@ object ImageFacts {
     /** Sin preparar: filtro de las imágenes que no están en ningún modo especial. */
     const val UNPREPARED = "sin"
 
-    private val sizes = ConcurrentHashMap<String, Pair<Int, Int>>()
+    /** Lo que se sabe de un fichero: medida, modo y, para saber si ha cambiado, tamaño y fecha. */
+    private class Facts(val w: Int, val h: Int, val mode: String?, val length: Long, val modified: Long)
+
+    /**
+     * Lo ya averiguado, por ruta. Se calcula una vez en segundo plano (learn) y se guarda en
+     * disco; al pintar solo se consulta, sin leer ficheros. Si un fichero cambia, se recalcula.
+     */
+    private val cache = ConcurrentHashMap<String, Facts>()
+    @Volatile
+    private var loaded = false
+
+    /** Cambia cuando se averigua algo nuevo, para que la pantalla se repinte. */
+    var version by mutableIntStateOf(0)
+        private set
+
+    private fun store(ctx: Context): File = File(ctx.filesDir, "datos-imagenes.json")
+
+    private fun ensureLoaded(ctx: Context) {
+        if (loaded) return
+        synchronized(this) {
+            if (loaded) return
+            try {
+                val file = store(ctx)
+                if (file.exists()) {
+                    val o = JSONObject(file.readText())
+                    for (path in o.keys()) {
+                        val f = o.getJSONObject(path)
+                        cache[path] = Facts(
+                            f.optInt("w"), f.optInt("h"), f.optString("mode").ifBlank { null },
+                            f.optLong("len"), f.optLong("mt"),
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                // sin datos guardados: se averiguan de nuevo
+            }
+            loaded = true
+        }
+    }
+
+    private fun save(ctx: Context) {
+        try {
+            val o = JSONObject()
+            for ((path, f) in cache) {
+                o.put(path, JSONObject().put("w", f.w).put("h", f.h).put("mode", f.mode ?: "").put("len", f.length).put("mt", f.modified))
+            }
+            store(ctx).writeText(o.toString())
+        } catch (e: Exception) {
+            // no es grave: se recalculará
+        }
+    }
+
+    private fun modeOf(file: File): String? {
+        if (!Ink.marked(file)) return null
+        val mode = Ink.note(file)?.optString("mode") ?: ""
+        return if (FrameGroup.MODES.contains(mode)) mode else FrameGroup.MODE_INK
+    }
+
+    /** Averigua, en segundo plano, lo que falte o haya cambiado de esos ficheros. */
+    suspend fun learnFiles(ctx: Context, files: List<File>) {
+        val changed = withContext(Dispatchers.IO) {
+            ensureLoaded(ctx)
+            var any = false
+            for (file in files) {
+                if (!file.exists()) continue
+                val length = file.length()
+                val modified = file.lastModified()
+                val known = cache[file.path]
+                if (known != null && known.length == length && known.modified == modified) continue
+                val size = Renderer.bounds(file) ?: Pair(0, 0)
+                cache[file.path] = Facts(size.first, size.second, modeOf(file), length, modified)
+                any = true
+            }
+            if (any) save(ctx)
+            any
+        }
+        if (changed) version++
+    }
+
+    suspend fun learn(ctx: Context, items: List<TrayItem>) = learnFiles(ctx, items.mapNotNull { it.full })
 
     /** El cuadro más grande dado de alta: es el que pide más resolución. */
     fun reference(config: Config): Pair<Int, Int> {
@@ -53,19 +141,12 @@ object ImageFacts {
         return if (biggest == null) Pair(2160, 3060) else Pair(biggest.targetWidth, biggest.targetHeight)
     }
 
-    /** Resolución de la imagen: la del fichero si ya está descargada, si no la que anunció la búsqueda. */
+    /** Resolución de la imagen: la del fichero si ya se averiguó, si no la que anunció la búsqueda. */
     fun size(item: TrayItem): Pair<Int, Int>? {
         val full = item.full
-        if (full != null && full.exists()) {
-            val key = full.path + "|" + full.length()
-            val known = sizes[key]
-            if (known != null) return known
-            val read = Renderer.bounds(full)
-            if (read != null) {
-                if (sizes.size > 2000) sizes.clear()
-                sizes[key] = read
-                return read
-            }
+        if (full != null) {
+            val known = cache[full.path]
+            if (known != null && known.w > 0) return Pair(known.w, known.h)
         }
         val candidate = item.candidate ?: return null
         return if (candidate.width > 0 && candidate.height > 0) Pair(candidate.width, candidate.height) else null
@@ -85,12 +166,10 @@ object ImageFacts {
         }
     }
 
-    /** Modo especial en que está preparada ("color", "tinta", "mono"), o null si no lo está. */
+    /** Modo especial en que está preparada ("color", "tinta", "mono"), o null si no lo está (o aún no se sabe). */
     fun mode(item: TrayItem): String? {
         val full = item.full ?: return null
-        if (!Ink.marked(full)) return null
-        val mode = Ink.note(full)?.optString("mode") ?: ""
-        return if (FrameGroup.MODES.contains(mode)) mode else FrameGroup.MODE_INK
+        return cache[full.path]?.mode
     }
 
     fun modeShort(mode: String): String = when (mode) {
@@ -99,15 +178,9 @@ object ImageFacts {
         else -> "Tinta china"
     }
 
-    /** Modo de una escena: el de sus imágenes si todas comparten uno. */
+    /** Modo de una escena: el de sus imágenes si todas comparten uno (de lo ya averiguado). */
     fun sceneMode(files: List<File>): String? {
-        val modes = files.map { f ->
-            if (!Ink.marked(f)) {
-                null
-            } else {
-                Ink.note(f)?.optString("mode")?.takeIf { FrameGroup.MODES.contains(it) } ?: FrameGroup.MODE_INK
-            }
-        }.distinct()
+        val modes = files.map { cache[it.path]?.mode }.distinct()
         return if (modes.size == 1) modes[0] else null
     }
 }
@@ -149,6 +222,11 @@ fun FilterRow(
     onMode: (String?) -> Unit,
     withModes: Boolean,
 ) {
+    val ctx = LocalContext.current
+    LaunchedEffect(items) { ImageFacts.learn(ctx, items) }
+    // Se lee para repintar cuando se averigua algo nuevo.
+    @Suppress("UNUSED_VARIABLE")
+    val seen = ImageFacts.version
     val qualities = items.map { ImageFacts.quality(ImageFacts.size(it), reference) }
     val modes = if (withModes) items.map { ImageFacts.mode(it) ?: ImageFacts.UNPREPARED } else emptyList()
     Row(

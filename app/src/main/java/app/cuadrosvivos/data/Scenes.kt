@@ -98,6 +98,21 @@ object Scenes {
         File(dir, "scene.json").writeText(json.toString())
     }
 
+    /** Cambia el nombre de una escena (su programación, si la tiene, sigue con ella). */
+    fun rename(ctx: Context, id: String, name: String): Boolean {
+        val dir = File(root(ctx), id)
+        val meta = File(dir, "scene.json")
+        if (dir.parentFile != root(ctx) || !meta.exists() || name.isBlank()) return false
+        return try {
+            val json = JSONObject(meta.readText())
+            json.put("name", name.trim())
+            meta.writeText(json.toString())
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     fun delete(ctx: Context, id: String) {
         val dir = File(root(ctx), id)
         if (dir.parentFile == root(ctx)) dir.deleteRecursively()

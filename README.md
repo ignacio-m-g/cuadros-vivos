@@ -107,6 +107,26 @@ En la biblioteca y en los resultados cada imagen lleva su resolución con un pun
 (verde: llena el cuadro más grande sin ampliar; ámbar: hasta ×1,5; rojo: más) y, si está
 preparada, su modo. Se puede filtrar por ambas cosas.
 
+## Backlog
+
+Ideas apuntadas, sin empezar:
+
+- **Copia de seguridad.** Biblioteca, escenas y preparadas a un álbum propio de Google Fotos
+  (p. ej. «Cuadros Vivos») o a una carpeta de Drive. El álbum de Google Fotos serviría además para
+  elegir desde ahí qué poner, y otro álbum podría ser la rotación (una foto cada hora).
+- **Decorador, fase 2.** Foto de la habitación → análisis con Gemini (colores, estilo, luz) →
+  propuestas de obras de museos de dominio público (Met, Art Institute of Chicago, Cleveland) por
+  parejas → vista previa sobre la foto → preparar y enviar. Fase 3: calibración y luz.
+- **Otros modelos de cuadro.** Separar lo que hoy es BLOOMIN8 (despertar por Bluetooth, API local,
+  envío exacto) detrás de una interfaz de «controlador» por marca, con un cuadro simulado por
+  modelo para probar sin tenerlo. Candidatos según documentación pública de cada fabricante.
+- **iOS.** Pasar la lógica (motor de tinta, búsqueda, escenas, controladores) a Kotlin
+  Multiplatform y hacer la interfaz en Compose Multiplatform o SwiftUI. Hace falta un Mac o
+  compilación en la nube (GitHub Actions con macOS) y cuenta de desarrollador de Apple.
+- **Publicación en Google Play.** Nombre en inglés, clave de firma privada, quitar el
+  actualizador propio (`REQUEST_INSTALL_PACKAGES`) y el modo demostración, política de privacidad
+  (claves de API en el móvil, nada en servidores) y ficha con capturas.
+
 ## Pruebas
 
 Batería de pruebas automáticas en `app/src/androidTest` (paquete `pruebas`). No necesitan ni los
