@@ -964,6 +964,8 @@ fun WallScreen(
                                 val loaded = Assistant.scenePendings(config, scene)
                                 Wall.pending = Wall.pending + loaded.map { Pair(it.first.id, it.second) }
                                 Wall.status = "Escena «${scene.name}» cargada en la pared. Pulsa Enviar."
+                                // Para verla hay que tener la pared en grande.
+                                wallCompact = false
                             },
                             onDelete = { scene ->
                                 confirm = Pair("¿Borrar la escena «${scene.name}»?") {
