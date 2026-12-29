@@ -337,6 +337,12 @@ fun PrepDialog(
                     Text("Preparar para tinta", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = onClose) { Text("Cancelar") }
                 }
+                Text(
+                    "Para pintura a tinta, grabados y caligrafía: deja el papel blanco, la tinta en negro y los sellos en rojo, " +
+                        "punto a punto, como lo pintará el panel. Una foto o un póster en color saldrán en blanco y negro: para eso no hace falta.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),

@@ -15,6 +15,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -100,14 +106,23 @@ fun WallCarousel(
     dragPos: Offset,
     frameBounds: SnapshotStateMap<String, Rect>,
     onTap: (String) -> Unit,
+    compact: Boolean = false,
+    busy: Boolean = false,
+    actions: ZoneActions? = null,
+    onExpand: () -> Unit = {},
 ) {
     val zones = wallZones(config)
     if (zones.isEmpty()) return
     val tallest = max(1, config.frames.maxOfOrNull { it.targetHeight } ?: 1)
 
+    if (compact) {
+        CompactWall(ctx, zones, tallest, pending, active, tick, dragging, dragPos, frameBounds, onTap, onExpand)
+        return
+    }
+
     if (zones.size == 1) {
         BoxWithConstraints(Modifier.padding(horizontal = 12.dp).fillMaxWidth()) {
-            ZonePanel(ctx, zones[0], tallest, maxWidth, 190.dp, pending, active, tick, dragging, dragPos, frameBounds, onTap)
+            ZonePanel(ctx, zones[0], tallest, maxWidth, 190.dp, pending, active, tick, dragging, dragPos, frameBounds, onTap, busy, actions)
         }
         return
     }
@@ -151,7 +166,7 @@ fun WallCarousel(
                     .testTag("pared")
                     .onGloballyPositioned { pagerBounds = it.boundsInRoot() },
             ) { page ->
-                ZonePanel(ctx, zones[page], tallest, pageWidth, 210.dp, pending, active, tick, dragging, dragPos, frameBounds, onTap)
+                ZonePanel(ctx, zones[page], tallest, pageWidth, 210.dp, pending, active, tick, dragging, dragPos, frameBounds, onTap, busy, actions)
             }
         }
         // Un punto por zona, con su nombre al tocarlo: dónde estás y cuántas hay.
@@ -198,6 +213,8 @@ private fun ZonePanel(
     dragPos: Offset,
     frameBounds: SnapshotStateMap<String, Rect>,
     onTap: (String) -> Unit,
+    busy: Boolean,
+    actions: ZoneActions?,
 ) {
     val frames = zone.frames
     // Separación: más juntos los de un mismo grupo.
@@ -262,5 +279,111 @@ private fun ZonePanel(
                 if (i < frames.size - 1) Spacer(Modifier.width(gaps[i].dp))
             }
         }
+        // Lo pendiente de esta zona se envía, se guarda o se quita aquí mismo, sin tocar las demás.
+        val ids = frames.filter { pending.containsKey(it.id) }.map { it.id }.toSet()
+        if (actions != null && ids.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().padding(top = 10.dp).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Button(
+                    enabled = !busy,
+                    onClick = { actions.send(ids) },
+                    contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
+                ) { Text("Enviar (${ids.size})") }
+                TextButton(onClick = { actions.scene(ids) }) { Text("Guardar escena") }
+                TextButton(enabled = !busy, onClick = { actions.clear(ids) }) { Text("Limpiar") }
+            }
+        }
+    }
+}
+
+/** Lo que se puede hacer con lo pendiente de una zona. */
+class ZoneActions(
+    val send: (Set<String>) -> Unit,
+    val scene: (Set<String>) -> Unit,
+    val clear: (Set<String>) -> Unit,
+)
+
+/**
+ * La pared plegada mientras se recorren los resultados: una franja con todos los cuadros en
+ * miniatura, que siguen sirviendo para soltar imágenes. Tocar la franja la despliega.
+ */
+@Composable
+private fun CompactWall(
+    ctx: Context,
+    zones: List<WallZone>,
+    tallest: Int,
+    pending: Map<String, Pending>,
+    active: Set<String>,
+    tick: Int,
+    dragging: Boolean,
+    dragPos: Offset,
+    frameBounds: SnapshotStateMap<String, Rect>,
+    onTap: (String) -> Unit,
+    onExpand: () -> Unit,
+) {
+    Row(
+        Modifier
+            .padding(horizontal = 12.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+            .testTag("pared-plegada")
+            .semantics { contentDescription = "Mostrar los cuadros en grande" }
+            .clickable { onExpand() }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            zones.forEachIndexed { z, zone ->
+                if (z > 0) {
+                    Box(
+                        Modifier.padding(horizontal = 10.dp).width(1.dp).height(52.dp)
+                            .background(MaterialTheme.colorScheme.outlineVariant),
+                    )
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (zone.caption.isNotBlank()) {
+                        Text(
+                            zone.caption.substringBefore(" · "),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        zone.frames.forEachIndexed { i, frame ->
+                            DisposableEffect(frame.id) { onDispose { frameBounds.remove(frame.id) } }
+                            val relative = (frame.targetHeight / tallest.toFloat()).coerceIn(0.6f, 1f)
+                            FrameTile(
+                                ctx = ctx,
+                                frame = frame,
+                                tileHeight = (56f * relative).dp,
+                                pending = pending[frame.id],
+                                highlighted = dragging && frameBounds[frame.id]?.contains(dragPos) == true,
+                                active = active.contains(frame.id),
+                                tick = tick,
+                                onBounds = { frameBounds[frame.id] = it },
+                                onTap = { onTap(frame.id) },
+                                compact = true,
+                            )
+                            if (i < zone.frames.size - 1) Spacer(Modifier.width(6.dp))
+                        }
+                    }
+                }
+            }
+        }
+        Text(
+            "▾",
+            modifier = Modifier.padding(start = 8.dp),
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }

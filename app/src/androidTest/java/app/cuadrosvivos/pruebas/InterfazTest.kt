@@ -31,6 +31,8 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.printToString
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import androidx.core.view.ViewCompat
@@ -296,7 +298,7 @@ class InterfazTest {
         compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").performClick()
         esperar(5, "la ficha del cuadro") { hay("Desliza para ver alternativas · 1 de 9") }
         compose.onNodeWithText("2160x3060 · batería 100% · Bluetooth configurado").assertIsDisplayed()
-        compose.onNodeWithText("Elegida").assertIsNotEnabled()
+        compose.onNodeWithText("Es la elegida para este cuadro").assertIsNotEnabled()
         compose.onNodeWithText("Enviar ahora a este cuadro").assertIsDisplayed()
         compose.onNodeWithText("Anteriores en este cuadro (toca para volver a ponerla)").assertIsDisplayed()
         compose.onNodeWithText("Despertar y comprobar").assertIsDisplayed()
@@ -305,7 +307,7 @@ class InterfazTest {
         compose.onNodeWithTag("carrusel").performTouchInput { swipeLeft() }
         esperar(10, "que el carrusel pase a la segunda imagen") { hay("Desliza para ver alternativas · 2 de 9") }
         compose.onNodeWithText("Usar esta").assertIsEnabled().performClick()
-        esperar(15, "que la segunda imagen quede elegida") { hay("Elegida") && !Wall.busy }
+        esperar(15, "que la segunda imagen quede elegida") { hay("Es la elegida para este cuadro") && !Wall.busy }
         val chosen = Wall.pending["demo-l"]
         assertNotNull(chosen)
         assertEquals("2160x3060 · Póster de ejemplo KIOTO", chosen!!.item.label)
@@ -1001,6 +1003,33 @@ class InterfazTest {
     }
 
     @Test
+    fun alRecorrerLosResultadosLaParedSePliegaYSigueAdmitiendoImagenes() = prueba {
+        abrir("home")
+        esperar(10, "la pared por zonas") { hay("Salón · díptico") }
+        // Lo pendiente del salón se envía desde su propia zona; no hay botones generales.
+        compose.onNodeWithText("Enviar (1)").assertIsDisplayed()
+        assertFalse(hay("Enviar todo (1)"))
+
+        // Al subir los resultados con el dedo, la pared se pliega a una franja.
+        compose.onRoot().performTouchInput {
+            swipe(Offset(centerX, height * 0.85f), Offset(centerX, height * 0.5f), 400)
+        }
+        esperar(5, "la pared plegada") { compose.onAllNodesWithTag("pared-plegada").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Enviar todo (1)").assertIsDisplayed()
+        // Los cuadros siguen ahí, en miniatura, para soltar imágenes y abrir su ficha.
+        compose.onNodeWithContentDescription("Cuadro Marco grande Der").assertIsDisplayed()
+
+        // Tocar la franja la despliega.
+        compose.onNodeWithTag("pared-plegada").performClick()
+        esperar(5, "la pared en grande") { hay("Salón · díptico") }
+        compose.onNodeWithText("Enviar (1)").assertIsDisplayed()
+
+        // Limpiar en la zona quita solo lo de esa zona.
+        compose.onNodeWithText("Limpiar").performClick()
+        esperar(5, "sin pendientes") { Wall.pending.isEmpty() }
+    }
+
+    @Test
     fun enLaPestanaCasaSeOrdenanUnenYMuevenLosCuadros() = prueba {
         abrir("rooms", "Identificar cuadros")
         assertTrue(hay("Salón"))
@@ -1119,7 +1148,7 @@ class InterfazTest {
         // En su ficha ya no se ofrece ajuste de imagen: se envía tal cual.
         compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").performClick()
         esperar(5, "la ficha del cuadro") { hay("Encuadrar") }
-        assertFalse("Lo ya preparado no se vuelve a preparar", hay("Tinta…"))
+        assertFalse("Lo ya preparado no se vuelve a preparar", hay("Tinta china…"))
         compose.onNodeWithText("Encuadrar").performClick()
         esperar(5, "el diálogo de encuadre") { hay("Imagen preparada para tinta: se envía tal cual.", parcial = true) }
         assertFalse(hay("Saturación", parcial = true))

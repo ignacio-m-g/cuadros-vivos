@@ -68,6 +68,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -101,6 +102,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -377,6 +381,24 @@ fun WallScreen(
     var openItem by remember { mutableStateOf<TrayItem?>(null) }
     var adjustFrameId by remember { mutableStateOf<String?>(null) }
     var askSceneName by remember { mutableStateOf(false) }
+    // Cuadros cuya imagen pendiente entra en la escena que se va a guardar (null: todos).
+    var sceneFrames by remember { mutableStateOf<Set<String>?>(null) }
+    // Pared plegada a una franja mientras se recorren los resultados.
+    var wallCompact by remember { mutableStateOf(false) }
+    val trayScroll = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y < -6f && !wallCompact) wallCompact = true
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                // Ya arriba del todo y se sigue tirando hacia abajo: vuelve la pared en grande.
+                if (available.y > 6f && wallCompact) wallCompact = false
+                return Offset.Zero
+            }
+        }
+    }
     var gallery by remember { mutableStateOf(Gallery.list(ctx)) }
     var scenes by remember { mutableStateOf(Scenes.list(ctx)) }
     var schedules by remember { mutableStateOf(Schedules.load(ctx)) }
@@ -533,12 +555,13 @@ fun WallScreen(
         }
     }
 
-    val sendAll: () -> Unit = {
+    // Envía lo pendiente de esos cuadros (null: de todos).
+    val sendSome: (Set<String>?) -> Unit = { only ->
         launchTask {
             val list = ArrayList<Pair<Frame, Pending>>()
             for (f in config.frames) {
                 val p = Wall.pending[f.id]
-                if (p != null) list.add(Pair(f, p))
+                if (p != null && (only == null || only.contains(f.id))) list.add(Pair(f, p))
             }
             val result = Assistant.send(ctx, list, { Wall.activeFrames = it }) { Wall.status = it }
             Wall.pending = Wall.pending - result.second.toSet()
@@ -547,6 +570,17 @@ fun WallScreen(
             reload()
         }
     }
+
+    val sendAll: () -> Unit = { sendSome(null) }
+
+    val zoneActions = ZoneActions(
+        send = { ids -> sendSome(ids) },
+        scene = { ids ->
+            sceneFrames = ids
+            askSceneName = true
+        },
+        clear = { ids -> Wall.pending = Wall.pending - ids },
+    )
 
     val sendOne: (Frame) -> Unit = { frame ->
         launchTask {
@@ -687,20 +721,29 @@ fun WallScreen(
                         dragPos = dragPos,
                         frameBounds = frameBounds,
                         onTap = { sheetFrameId = it },
+                        compact = wallCompact,
+                        busy = Wall.busy,
+                        actions = zoneActions,
+                        onExpand = { wallCompact = false },
                     )
-                    SetupCard(config, onSettings)
+                    if (!wallCompact) SetupCard(config, onSettings)
                 }
 
-                // Mientras se busca en la biblioteca con el teclado abierto, todo el sitio es para los resultados.
-                if (Wall.pending.isNotEmpty() && !searching) {
+                // Cada zona lleva sus propios botones. Si hay pendientes en varias zonas, o la pared
+                // está plegada, aquí van los de todo a la vez.
+                val zonesWithPending = wallZones(config).count { z -> z.frames.any { Wall.pending.containsKey(it.id) } }
+                if (Wall.pending.isNotEmpty() && !searching && (zonesWithPending > 1 || wallCompact)) {
                     Row(
-                        Modifier.padding(horizontal = 12.dp),
+                        Modifier.padding(horizontal = 12.dp).horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Button(enabled = !Wall.busy, onClick = sendAll) { Text("Enviar (${Wall.pending.size})") }
-                        TextButton(onClick = { askSceneName = true }) { Text("Guardar escena") }
-                        TextButton(enabled = !Wall.busy, onClick = { Wall.pending = emptyMap() }) { Text("Limpiar") }
+                        Button(enabled = !Wall.busy, onClick = sendAll) { Text("Enviar todo (${Wall.pending.size})") }
+                        TextButton(onClick = {
+                            sceneFrames = null
+                            askSceneName = true
+                        }) { Text("Escena con todo") }
+                        TextButton(enabled = !Wall.busy, onClick = { Wall.pending = emptyMap() }) { Text("Limpiar todo") }
                     }
                 }
                 if (Wall.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
@@ -758,7 +801,7 @@ fun WallScreen(
                         )
                     }
                 }
-                Box(Modifier.weight(1f).fillMaxWidth()) {
+                Box(Modifier.weight(1f).fillMaxWidth().nestedScroll(trayScroll)) {
                     // Qué imágenes de la bandeja están ya puestas en algún cuadro.
                     val used = HashMap<String, String>()
                     for (f in config.frames) {
@@ -1172,8 +1215,10 @@ fun WallScreen(
 
     if (askSceneName) {
         var name by remember { mutableStateOf("") }
+        val only = sceneFrames
+        val chosen = if (only == null) Wall.pending else Wall.pending.filterKeys { only.contains(it) }
         // Una escena cuyos cuadros son todos de una habitación (o de un grupo) queda ligada a ella.
-        val reach = config.scopeOf(Wall.pending.keys)
+        val reach = config.scopeOf(chosen.keys)
         val reachLabel = config.scopeLabel(reach.first, reach.second)
         AlertDialog(
             onDismissRequest = { askSceneName = false },
@@ -1192,7 +1237,7 @@ fun WallScreen(
             confirmButton = {
                 TextButton(enabled = name.isNotBlank(), onClick = {
                     val places = config.framesOfScope(reach.first, reach.second).map { it.id }
-                    val entries = Wall.pending.map {
+                    val entries = chosen.map {
                         SceneEntry(it.key, it.value.file, it.value.cx, it.value.cy, it.value.zoom, places.indexOf(it.key))
                     }
                     Scenes.save(ctx, name.trim(), entries, reach.first, reach.second)
@@ -1264,6 +1309,7 @@ fun FrameTile(
     tick: Int,
     onBounds: (Rect) -> Unit,
     onTap: () -> Unit,
+    compact: Boolean = false,
 ) {
     val aspect = frame.targetWidth / frame.targetHeight.toFloat()
     val borderColor = when {
@@ -1277,10 +1323,10 @@ fun FrameTile(
             Modifier
                 .height(tileHeight)
                 .aspectRatio(aspect, matchHeightConstraintsFirst = true)
-                .shadow(10.dp, RoundedCornerShape(3.dp))
+                .shadow(if (compact) 2.dp else 10.dp, RoundedCornerShape(3.dp))
                 .background(Color(0xFF2B241E))
-                .border(borderWidth, borderColor, RoundedCornerShape(3.dp))
-                .padding(5.dp)
+                .border(if (compact) minOf(borderWidth, 2.dp) else borderWidth, borderColor, RoundedCornerShape(3.dp))
+                .padding(if (compact) 2.dp else 5.dp)
                 .background(Color.White)
                 .onGloballyPositioned { onBounds(it.boundsInRoot()) }
                 .semantics {
@@ -1306,6 +1352,7 @@ fun FrameTile(
                 }
             }
         }
+        if (compact) return@Column
         Text(
             frame.name.ifBlank { "Cuadro" },
             modifier = Modifier.padding(top = 8.dp).width(maxOf(tileHeight * aspect, 76.dp)),
@@ -1731,6 +1778,22 @@ fun FrameSheet(
                 }
                 if (busy && Wall.status.isNotBlank()) Text(Wall.status, style = MaterialTheme.typography.bodySmall)
 
+                // Lo que más se usa, lo primero: quitar, encuadrar, pasar a tinta y enviar.
+                if (pending != null) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onRemove, modifier = Modifier.weight(1f)) { Text("Quitar", maxLines = 1) }
+                        OutlinedButton(onClick = onAdjust, modifier = Modifier.weight(1f)) { Text("Encuadrar", maxLines = 1) }
+                        if (!Ink.marked(pending.file)) {
+                            OutlinedButton(enabled = !busy, onClick = onPrepare, modifier = Modifier.weight(1f)) {
+                                Text("Tinta china…", maxLines = 1)
+                            }
+                        }
+                    }
+                    Button(enabled = !busy, onClick = onSendNow, modifier = Modifier.fillMaxWidth()) {
+                        Text("Enviar ahora a este cuadro")
+                    }
+                }
+
                 if (list.isNotEmpty()) {
                     val start = max(0, list.indexOfFirst { it.id == currentId })
                     val pagerState = rememberPagerState(initialPage = start, pageCount = { list.size })
@@ -1762,24 +1825,8 @@ fun FrameSheet(
                     }
                     val shown = list[pagerState.currentPage.coerceIn(0, list.size - 1)]
                     val isCurrent = currentId != null && currentId == shown.id
-                    Row(
-                        Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Button(enabled = !busy && !isCurrent, onClick = { onUse(shown) }) {
-                            Text(if (isCurrent) "Elegida" else "Usar esta")
-                        }
-                        if (pending != null) {
-                            TextButton(onClick = onAdjust) { Text("Encuadrar") }
-                            if (!Ink.marked(pending.file)) TextButton(enabled = !busy, onClick = onPrepare) { Text("Tinta…") }
-                            TextButton(onClick = onRemove) { Text("Quitar") }
-                        }
-                    }
-                    if (pending != null) {
-                        Button(enabled = !busy, onClick = onSendNow, modifier = Modifier.fillMaxWidth()) {
-                            Text("Enviar ahora a este cuadro")
-                        }
+                    FilledTonalButton(enabled = !busy && !isCurrent, onClick = { onUse(shown) }, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (isCurrent) "Es la elegida para este cuadro" else "Usar esta")
                     }
                 } else {
                     Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
