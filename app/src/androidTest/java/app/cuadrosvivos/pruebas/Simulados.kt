@@ -632,9 +632,10 @@ class FakeFrame(val name: String, val width: Int = 2160, val height: Int = 3060)
             note(request, path)
             val prefix = "/gallerys/${query["gallery_name"] ?: ""}/"
             val limit = (query["limit"] ?: "100").toIntOrNull() ?: 100
+            val offset = (query["offset"] ?: "0").toIntOrNull() ?: 0
             val data = JSONArray()
             val names = files.keys.filter { it.startsWith(prefix) }.sorted()
-            for (key in names.take(limit)) {
+            for (key in names.drop(offset).take(limit)) {
                 val item = JSONObject()
                 item.put("name", key.removePrefix(prefix))
                 item.put("size", files[key]?.size ?: 0)

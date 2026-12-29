@@ -1028,7 +1028,9 @@ class FlujoTest {
         val first = items[0].full
         assertNotNull(first)
         assertArrayEquals(beach, first!!.readBytes())
-        assertTrue(first.name.startsWith("dev_"))
+        assertTrue("Se guardan para siempre, no en la caché", first.path.contains("/en-cuadros/"))
+        // Lo que no se pudo traer queda dicho en el registro, con el motivo.
+        assertTrue(Lab.registro(), Lab.registro().contains("Marco grande Izq: 2 nuevas, 0 ya traídas, 1 puestas por esta app (no se traen); sin traer: rota.jpg (no es una imagen legible"))
 
         // Una imagen de un cuadro se puede poner en otro, sin ensuciar la biblioteca.
         val result = Assistant.send(ctx, listOf(Pair(cuadros[1], Pending(items[0], first, 0.5f, 0.5f, 1f)))) { }
@@ -1040,6 +1042,31 @@ class FlujoTest {
         val downloads = izq.count("/gallerys/default/playa.jpg")
         assertEquals(3, Assistant.loadFromFrames(ctx) { }.items.size)
         assertEquals(downloads, izq.count("/gallerys/default/playa.jpg"))
+        assertTrue(Lab.registro().contains("Marco grande Izq: 0 nuevas, 2 ya traídas"))
+
+        // Al abrir la app están sin despertar a nadie.
+        val hitsBefore = izq.hits.size
+        assertEquals(items.map { it.label }, Assistant.storedFrameImages(ctx).map { it.label })
+        assertEquals(hitsBefore, izq.hits.size)
+
+        // Lo que el cuadro ya no tiene se olvida; lo nuevo se añade; un cuadro que no responde conserva lo suyo.
+        izq.files.remove("/gallerys/viajes/monte.jpg")
+        izq.guardar("default", "nueva.jpg", Img.liso(1200, 1600, Img.AMARILLO), 500L)
+        peq.dormido = true
+        val again = Assistant.loadFromFrames(ctx) { }
+        assertEquals(listOf("Cuadro pequeño 1"), again.missing)
+        assertEquals(
+            listOf("Marco grande Izq · nueva.jpg", "Marco grande Izq · playa.jpg", "Cuadro pequeño 1 · retrato.jpg"),
+            again.items.map { it.label },
+        )
+    }
+
+    @Test
+    fun seTraenTodasLasImagenesDeUnaGaleriaGrandePorPaginas(): Unit = runBlocking {
+        for (i in 0 until 75) izq.guardar("default", "obra_${100 + i}.jpg", Img.liso(300, 400, Img.CIAN), i.toLong())
+        val loaded = Assistant.loadFromFrames(ctx) { }
+        assertEquals(75, loaded.items.count { it.label.startsWith("Marco grande Izq") })
+        assertTrue(Lab.registro().contains("Marco grande Izq: 75 imágenes guardadas en el cuadro (default: 75)"))
     }
 
     @Test

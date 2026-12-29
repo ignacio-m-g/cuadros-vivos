@@ -410,6 +410,13 @@ fun WallScreen(
     // Imágenes llegadas desde otra app: se refresca la biblioteca. La ficha de la primera queda
     // abierta mientras Wall.incoming siga puesta, también si Android recrea la pantalla entonces.
     LaunchedEffect(Wall.tick) { gallery = Gallery.list(ctx) }
+    // Lo ya traído de los cuadros sigue ahí al volver a abrir la app, sin despertarlos.
+    LaunchedEffect(Unit) {
+        if (Wall.deviceItems.isEmpty()) {
+            val stored = withContext(Dispatchers.IO) { Assistant.storedFrameImages(ctx) }
+            if (Wall.deviceItems.isEmpty()) Wall.deviceItems = stored
+        }
+    }
     val closeItem: () -> Unit = {
         openItem = null
         Wall.incoming = null
@@ -953,7 +960,7 @@ fun WallScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    "Lo que ya tienen guardado los cuadros, puesto desde la app de BLOOMIN8.",
+                                    "Lo que tienen guardado los cuadros, puesto desde la app de BLOOMIN8. Se queda aquí; «Buscar nuevas» trae solo lo que falte.",
                                     modifier = Modifier.weight(1f),
                                     style = MaterialTheme.typography.labelSmall,
                                 )
@@ -962,13 +969,13 @@ fun WallScreen(
                                         val loaded = Assistant.loadFromFrames(ctx) { Wall.status = it }
                                         Wall.deviceItems = loaded.items
                                         Wall.status = if (loaded.missing.isEmpty()) {
-                                            "${loaded.items.size} imágenes leídas de los cuadros."
+                                            "${loaded.items.size} imágenes de los cuadros, al día. El detalle de cada cuadro está en ⚙ → Log."
                                         } else {
                                             "${loaded.items.size} imágenes leídas. No respondieron: ${loaded.missing.joinToString(", ")}. Mira ⚙ → Log para el detalle."
                                         }
                                         reload()
                                     }
-                                }) { Text(if (Wall.deviceItems.isEmpty()) "Cargar" else "Recargar") }
+                                }) { Text(if (Wall.deviceItems.isEmpty()) "Cargar" else "Buscar nuevas") }
                             }
                             TrayGrid(
                                 Wall.deviceItems,

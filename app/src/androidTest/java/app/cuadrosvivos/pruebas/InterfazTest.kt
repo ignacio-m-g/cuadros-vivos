@@ -571,11 +571,11 @@ class InterfazTest {
         esperar(5, "la pestaña de lo guardado en los cuadros") { hay("Cargar") }
 
         compose.onNodeWithText("Cargar").performClick()
-        esperar(60, "que se lean las imágenes de los cuadros") { terminado("2 imágenes leídas de los cuadros.") }
+        esperar(60, "que se lean las imágenes de los cuadros") { terminado("2 imágenes de los cuadros, al día. El detalle de cada cuadro está en ⚙ → Log.") }
         esperar(5, "las miniaturas de lo leído") {
             hayDescripcion("Cuadro pequeño · playa.jpg") && hayDescripcion("Marco grande Izq · monte.jpg")
         }
-        assertTrue(hay("Recargar"))
+        assertTrue(hay("Buscar nuevas"))
 
         // La del cuadro pequeño se pone en el grande derecho.
         compose.onNodeWithContentDescription("Cuadro pequeño · playa.jpg").performClick()

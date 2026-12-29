@@ -537,12 +537,21 @@ object Pusher {
                 saveInfo(ctx, frame, info)
                 val out = ArrayList<Pair<String, Long>>()
                 val client = FrameClient(frame.ip)
+                val counts = ArrayList<String>()
                 for (gallery in client.galleries()) {
-                    for (entry in client.images(gallery, 60)) {
+                    val inGallery = client.allImages(gallery)
+                    counts.add("$gallery: ${inGallery.size}")
+                    for (entry in inGallery) {
                         out.add(Pair("/gallerys/$gallery/${entry.first}", entry.second))
                     }
                 }
-                Store.log(ctx, "${frame.name}: ${out.size} imágenes guardadas en el cuadro")
+                val showing = info.optString("image")
+                val listed = out.any { it.first == showing }
+                Store.log(
+                    ctx,
+                    "${frame.name}: ${out.size} imágenes guardadas en el cuadro (${counts.joinToString(", ")}); " +
+                        "en pantalla: ${showing.ifBlank { "nada" }}" + if (showing.isNotBlank() && !listed) " (no está entre las guardadas)" else "",
+                )
                 out
             }
         }

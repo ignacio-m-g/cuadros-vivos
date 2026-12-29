@@ -25,6 +25,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -612,7 +613,7 @@ object Assistant {
                 sent.add(t.frame.id)
                 // Lo enviado también queda en la biblioteca (salvo escenas, historial y lo leído de los cuadros).
                 val path = t.pending.file.path
-                val own = path.contains("/scenes/") || path.contains("/history/") || t.pending.file.name.startsWith("dev_")
+                val own = path.contains("/scenes/") || path.contains("/history/") || path.contains("/en-cuadros/")
                 if (!own) Gallery.addCopy(ctx, t.pending.file, t.pending.item.label)
             } else if (outcome != null && outcome.why.isNotBlank()) {
                 reasons.add("${t.frame.name}: ${outcome.why}")
@@ -631,9 +632,42 @@ object Assistant {
     /** Lo leído de los cuadros: las imágenes y los nombres de los cuadros que no respondieron. */
     class FrameImages(val items: List<TrayItem>, val missing: List<String>)
 
+    /** Carpeta donde se guardan, para siempre, las imágenes traídas de un cuadro. */
+    private fun frameFolder(ctx: Context, frameId: String): File {
+        val safe = frameId.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return File(File(ctx.filesDir, "en-cuadros"), safe)
+    }
+
+    private fun safeName(path: String): String = path.trimStart('/').replace(Regex("[^A-Za-z0-9._-]"), "_")
+
+    /** Lo ya traído de los cuadros, sin despertarlos: lo que se enseña al abrir la app. */
+    fun storedFrameImages(ctx: Context): List<TrayItem> {
+        val cfg = Store.load(ctx)
+        val out = ArrayList<TrayItem>()
+        for (frame in cfg.ordered()) {
+            val folder = frameFolder(ctx, frame.id)
+            val index = File(folder, "indice.json")
+            if (!index.exists()) continue
+            val arr = try {
+                JSONArray(index.readText())
+            } catch (e: Exception) {
+                continue
+            }
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val file = File(folder, o.optString("file"))
+                if (!file.exists()) continue
+                val name = o.optString("path").substringAfterLast('/')
+                out.add(TrayItem(id = file.path, thumb = file, full = file, candidate = null, label = "${frame.name} · $name"))
+            }
+        }
+        return out
+    }
+
     /**
-     * Trae las imágenes que ya están guardadas en los cuadros (las puestas con la app de
-     * BLOOMIN8) para poder reutilizarlas en cualquiera. Despierta los cuadros si hace falta.
+     * Pone al día las imágenes guardadas en los cuadros (las puestas con la app de BLOOMIN8) para
+     * reutilizarlas en cualquiera. Lo ya traído se conserva: de cada cuadro solo se descarga lo
+     * nuevo y se olvida lo que el cuadro ya no tiene. Un cuadro que no responde conserva lo suyo.
      */
     suspend fun loadFromFrames(ctx: Context, progress: (String) -> Unit): FrameImages = withContext(Dispatchers.IO) {
         val cfg = Store.load(ctx)
@@ -641,40 +675,67 @@ object Assistant {
         // Primero se despiertan todos y después se leen: con el móvil bajando imágenes por la
         // Wi-Fi, a su Bluetooth le cuesta mucho más conectar con los cuadros que faltan.
         val awake = Pusher.rouse(ctx, cfg.frames, progress)
-        progress("Leyendo las imágenes de los cuadros…")
-        val perFrame = coroutineScope {
+        progress("Comprobando qué hay de nuevo en los cuadros…")
+        val missing = coroutineScope {
             cfg.frames.map { frame ->
                 async {
-                    val out = ArrayList<TrayItem>()
                     val listed = if (awake.contains(frame.id)) Pusher.listImages(ctx, frame) else null
-                    if (!awake.contains(frame.id)) Store.log(ctx, "${frame.name}: no responde; no se pueden leer sus imágenes")
+                    if (listed == null) {
+                        if (!awake.contains(frame.id)) Store.log(ctx, "${frame.name}: no responde; se conserva lo que ya se había traído")
+                        return@async frame.name
+                    }
+                    val folder = frameFolder(ctx, frame.id)
+                    folder.mkdirs()
                     // Fuera lo que puso esta misma app y lo que no es una imagen (los datos del envío exacto).
-                    val entries = (listed ?: emptyList())
+                    val entries = listed
                         .filter {
                             val name = it.first.substringAfterLast('/')
                             !name.startsWith("cv_") && !name.endsWith(".bin")
                         }
                         .sortedByDescending { it.second }
-                        .take(24)
+                    val kept = JSONArray()
+                    val keepFiles = HashSet<String>()
+                    var fresh = 0
+                    var already = 0
+                    val problems = ArrayList<String>()
                     for (entry in entries) {
-                        val safe = entry.first.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                        val file = File(ctx.cacheDir, "dev_${frame.id.take(8)}_$safe")
-                        if (!file.exists() || file.length() == 0L) {
-                            val bytes = Pusher.fetch(frame, entry.first) ?: continue
+                        val local = safeName(entry.first)
+                        val file = File(folder, local)
+                        if (file.exists() && file.length() > 0L && Renderer.bounds(file) != null) {
+                            already++
+                        } else {
+                            progress("${frame.name}: descargando ${entry.first.substringAfterLast('/')}…")
+                            val bytes = Pusher.fetch(frame, entry.first)
+                            if (bytes == null) {
+                                problems.add("${entry.first.substringAfterLast('/')} (no se pudo descargar)")
+                                continue
+                            }
                             file.writeBytes(bytes)
+                            if (Renderer.bounds(file) == null) {
+                                problems.add("${entry.first.substringAfterLast('/')} (no es una imagen legible, ${bytes.size / 1024} KB)")
+                                file.delete()
+                                continue
+                            }
+                            fresh++
                         }
-                        if (Renderer.bounds(file) == null) {
-                            file.delete()
-                            continue
-                        }
-                        val name = entry.first.substringAfterLast('/')
-                        out.add(TrayItem(id = file.path, thumb = file, full = file, candidate = null, label = "${frame.name} · $name"))
+                        keepFiles.add(local)
+                        kept.put(JSONObject().put("path", entry.first).put("time", entry.second).put("file", local))
                     }
-                    Pair(out, if (listed == null) frame.name else null)
+                    // Lo que el cuadro ya no tiene se olvida.
+                    folder.listFiles()?.forEach { f -> if (f.name != "indice.json" && !keepFiles.contains(f.name)) f.delete() }
+                    File(folder, "indice.json").writeText(kept.toString())
+                    val skipped = listed.size - entries.size
+                    Store.log(
+                        ctx,
+                        "${frame.name}: $fresh nuevas, $already ya traídas" +
+                            (if (skipped > 0) ", $skipped puestas por esta app (no se traen)" else "") +
+                            (if (problems.isNotEmpty()) "; sin traer: ${problems.joinToString(", ")}" else ""),
+                    )
+                    null
                 }
-            }.awaitAll()
+            }.awaitAll().filterNotNull()
         }
-        FrameImages(perFrame.flatMap { it.first }, perFrame.mapNotNull { it.second })
+        FrameImages(storedFrameImages(ctx), missing)
     }
 
     /** Copia a la biblioteca las fotos elegidas en el selector del sistema (incluye Google Fotos). */

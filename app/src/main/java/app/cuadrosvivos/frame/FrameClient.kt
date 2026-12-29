@@ -264,14 +264,26 @@ class FrameClient(private val ip: String) {
         return found ?: emptyList()
     }
 
+    /** Todas las imágenes de una galería, pidiéndolas por páginas (hasta "most"). */
+    fun allImages(gallery: String, most: Int = 1000): List<Pair<String, Long>> {
+        val out = ArrayList<Pair<String, Long>>()
+        val page = 60
+        while (out.size < most) {
+            val got = images(gallery, page, out.size)
+            out.addAll(got)
+            if (got.size < page) break
+        }
+        return out
+    }
+
     /** GET /gallery: imágenes de una galería, como pares (nombre, fecha). */
-    fun images(gallery: String, limit: Int): List<Pair<String, Long>> {
+    fun images(gallery: String, limit: Int, offset: Int = 0): List<Pair<String, Long>> {
         val found = run(
             transfer,
             {
                 val u = url("gallery")
                     .addQueryParameter("gallery_name", gallery)
-                    .addQueryParameter("offset", "0")
+                    .addQueryParameter("offset", offset.toString())
                     .addQueryParameter("limit", limit.toString())
                     .build()
                 Request.Builder().url(u).build()
