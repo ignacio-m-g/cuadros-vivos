@@ -1,4 +1,4 @@
-# Cuadros Vivos (POC)
+# Wallmuse (POC, antes «Cuadros Vivos»)
 
 App Android (Kotlin + Compose) para poner imágenes en cuadros BLOOMIN8 a partir de una orden
 hablada. Sin servidor: el móvil interpreta la orden, consigue la imagen, despierta el cuadro
@@ -112,7 +112,7 @@ preparada, su modo. Se puede filtrar por ambas cosas.
 Ideas apuntadas, sin empezar:
 
 - **Copia de seguridad.** Biblioteca, escenas y preparadas a un álbum propio de Google Fotos
-  (p. ej. «Cuadros Vivos») o a una carpeta de Drive. El álbum de Google Fotos serviría además para
+  (p. ej. «Wallmuse») o a una carpeta de Drive. El álbum de Google Fotos serviría además para
   elegir desde ahí qué poner, y otro álbum podría ser la rotación (una foto cada hora).
 - **Decorador, fase 2.** Foto de la habitación → análisis con Gemini (colores, estilo, luz) →
   propuestas de obras de museos de dominio público (Met, Art Institute of Chicago, Cleveland) por
@@ -123,7 +123,9 @@ Ideas apuntadas, sin empezar:
 - **iOS.** Pasar la lógica (motor de tinta, búsqueda, escenas, controladores) a Kotlin
   Multiplatform y hacer la interfaz en Compose Multiplatform o SwiftUI. Hace falta un Mac o
   compilación en la nube (GitHub Actions con macOS) y cuenta de desarrollador de Apple.
-- **Publicación en Google Play.** Nombre en inglés, clave de firma privada, quitar el
+- **Publicación en Google Play.** Nombre elegido: **Wallmuse** (comprobar antes en la EUIPO y en
+  Google Play; ficha sugerida «Wallmuse – e-ink smart frames»). Identificador definitivo del
+  paquete (hoy `app.cuadrosvivos`; al cambiarlo, Play lo trata como app nueva), clave de firma privada, quitar el
   actualizador propio (`REQUEST_INSTALL_PACKAGES`) y el modo demostración, política de privacidad
   (claves de API en el móvil, nada en servidores) y ficha con capturas.
 

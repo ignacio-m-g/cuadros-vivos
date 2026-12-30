@@ -133,7 +133,7 @@ class InterfazTest {
      * Abre la app; con "demo" arranca con los datos de demostración apuntando a los cuadros
      * simulados. visible: texto que debe verse cuando la pantalla de arranque ya está lista.
      */
-    private fun abrir(demo: String? = null, visible: String = "Cuadros Vivos") {
+    private fun abrir(demo: String? = null, visible: String = "Wallmuse") {
         val intent = Intent(Lab.ctx, MainActivity::class.java)
         if (demo != null) {
             intent.putExtra("demo", demo)
@@ -245,7 +245,7 @@ class InterfazTest {
     @Test
     fun laParedMuestraLosCuadrosYLaPropuesta() = prueba {
         abrir("wall")
-        compose.onNodeWithText("Cuadros Vivos").assertIsDisplayed()
+        compose.onNodeWithText("Wallmuse").assertIsDisplayed()
         compose.onNodeWithContentDescription("Cuadro Cuadro pequeño").assertIsDisplayed()
         compose.onNodeWithContentDescription("Cuadro Marco grande Izq, con imagen pendiente de enviar").assertIsDisplayed()
         compose.onNodeWithContentDescription("Cuadro Marco grande Der").assertIsDisplayed()
@@ -928,7 +928,7 @@ class InterfazTest {
         assertTrue(hay("línea de prueba en el registro", parcial = true))
 
         compose.onNodeWithText("← Volver").performClick()
-        esperar(5, "la pared") { hay("Cuadros Vivos") }
+        esperar(5, "la pared") { hay("Wallmuse") }
         compose.onNodeWithText("Enviar (1)").assertIsDisplayed()
     }
 
@@ -984,7 +984,7 @@ class InterfazTest {
         assertEquals(listOf("demo-l", "demo-r"), Store.load(Lab.ctx).frames.map { it.id })
 
         compose.onNodeWithText("← Volver").performClick()
-        esperar(5, "la pared sin ese cuadro") { hay("Cuadros Vivos") && !hayDescripcion("Cuadro Entrada") }
+        esperar(5, "la pared sin ese cuadro") { hay("Wallmuse") && !hayDescripcion("Cuadro Entrada") }
         assertTrue(hayDescripcion("Cuadro Marco grande Der"))
     }
 

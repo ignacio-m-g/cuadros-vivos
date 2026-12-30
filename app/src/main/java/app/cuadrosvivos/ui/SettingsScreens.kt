@@ -442,7 +442,7 @@ fun LogTab(ctx: Context) {
             OutlinedButton(onClick = { text = Store.readLog(ctx) }) { Text("Refrescar") }
             OutlinedButton(onClick = {
                 val clipboard = ctx.getSystemService(ClipboardManager::class.java)
-                clipboard?.setPrimaryClip(ClipData.newPlainText("Cuadros Vivos", Store.readLog(ctx)))
+                clipboard?.setPrimaryClip(ClipData.newPlainText("Wallmuse", Store.readLog(ctx)))
             }) { Text("Copiar todo") }
         }
         Text(text.ifBlank { "Sin actividad todavía." }, style = MaterialTheme.typography.bodySmall)

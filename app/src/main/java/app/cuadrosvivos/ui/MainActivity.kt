@@ -738,7 +738,7 @@ fun WallScreen(
                     Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Cuadros Vivos", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    Text("Wallmuse", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                     IconButton(onClick = onSettings) {
                         Icon(Icons.Outlined.Settings, contentDescription = "Configuración")
                     }
