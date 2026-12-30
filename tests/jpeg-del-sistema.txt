@@ -1,0 +1,2 @@
+muestreo de color (Y, Cb, Cr): 2x2, 1x1, 1x1
+rayas rojas de 3 puntos, calidad 100: error máximo 68 de 255; 2976 de 9216 puntos se apartan más de 32
